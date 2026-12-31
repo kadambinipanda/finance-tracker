@@ -6,8 +6,21 @@ target/
 node_modules/
 dist/
 
-# Secrets
+# Local credentials and financial records
 .env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.dump
+*.backup
+*.sql.gz
+*.csv
+*.xls
+*.xlsx
+*.pdf
 
 # IDE
 .idea/

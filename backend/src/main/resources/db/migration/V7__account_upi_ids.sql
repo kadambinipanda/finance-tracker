@@ -1,0 +1,1 @@
+ALTER TABLE accounts ADD COLUMN upi_ids TEXT[] NOT NULL DEFAULT '{}';
