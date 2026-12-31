@@ -2,6 +2,8 @@ package com.kadambini.finance_tracker;
 
 import com.kadambini.finance_tracker.portfolio.AmfiDirectory;
 import com.kadambini.finance_tracker.portfolio.InstrumentService;
+import org.apache.poi.hssf.usermodel.HSSFWorkbook;
+import org.apache.poi.xssf.usermodel.XSSFWorkbook;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -9,6 +11,7 @@ import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.context.annotation.Import;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
@@ -16,6 +19,7 @@ import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilde
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
+import java.io.ByteArrayOutputStream;
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
@@ -340,6 +344,95 @@ class FinanceTrackerApiTests {
         assertEquals(2, count("investment_transactions", owner.id()));
         send(get(API + "/portfolio/holdings"), owner, null).andExpect(status().isOk())
                 .andExpect(jsonPath("$.total").value(2));
+    }
+
+    @Test
+    void importsZerodhaXlsxWithReportHeadingsAndDeduplicatesTheSameCsv() throws Exception {
+        var owner = person();
+        var code = "XLSX" + UUID.randomUUID().toString().substring(0, 7).toUpperCase(java.util.Locale.ROOT);
+        assertEquals(0, count("investment_transactions", owner.id()));
+        assertEquals(0, count("import_batches", owner.id()));
+        var headers = List.of("symbol", "trade_date", "trade_type", "quantity", "price", "exchange", "trade_id");
+        MockMultipartFile file;
+        try (var book = new XSSFWorkbook(); var bytes = new ByteArrayOutputStream()) {
+            var equity = book.createSheet("Equity");
+            equity.createRow(0).createCell(0).setCellValue("Tradebook");
+            equity.createRow(4).createCell(1).setCellValue("Client account metadata");
+            var header = equity.createRow(14);
+            for (int index = 0; index < headers.size(); index++) header.createCell(index).setCellValue(headers.get(index));
+            var trade = equity.createRow(16);
+            trade.createCell(0).setCellValue(code);
+            var date = trade.createCell(1);
+            date.setCellValue(LocalDate.of(2026, 1, 5));
+            var style = book.createCellStyle();
+            style.setDataFormat(book.createDataFormat().getFormat("dd/mm/yyyy"));
+            date.setCellStyle(style);
+            trade.createCell(2).setCellValue("buy");
+            trade.createCell(3).setCellValue(2);
+            trade.createCell(4).setCellValue(100.123456);
+            trade.createCell(5).setCellValue("NSE");
+            trade.createCell(6).setCellValue("001234567890123456");
+            book.write(bytes);
+            file = new MockMultipartFile("file", "tradebook.xlsx", null, bytes.toByteArray());
+        }
+        var workbook = read(mvc.perform(multipart(API + "/imports/spreadsheet/mapping").file(file).param("source", "ZERODHA")
+                .header("Authorization", "Bearer " + owner.token())).andExpect(status().isOk())
+                .andExpect(jsonPath("$.sheets[0].name").value("Equity"))
+                .andExpect(jsonPath("$.rowNumbers[0]").value(17))
+                .andExpect(jsonPath("$.mapping.suggested.externalId").value("trade_id")));
+        assertEquals(0, count("import_batches", owner.id()));
+        var mapping = workbook.get("mapping").get("suggested");
+        var preview = read(send(post(API + "/imports"), owner,
+                Map.of("source", "ZERODHA", "csv", workbook.get("csv").asText(), "mapping", mapping))
+                .andExpect(status().isCreated()).andExpect(jsonPath("$.rows[0].state").value("READY"))
+                .andExpect(jsonPath("$.rows[0].investment.date").value("2026-01-05")));
+        assertEquals(0, count("investment_transactions", owner.id()));
+        var batch = preview.get("batch").get("id").asLong();
+        send(post(API + "/imports/" + batch + "/commit"), owner, null).andExpect(jsonPath("$.importedRows").value(1));
+        assertEquals(new BigDecimal("100.123456"), db.sql("SELECT price FROM investment_transactions WHERE user_id = :user")
+                .param("user", owner.id()).query(BigDecimal.class).single());
+        var originalCsv = String.join(",", headers) + "\n" + code + ",2026-01-05,buy,2,100.123456,NSE,001234567890123456\n";
+        send(post(API + "/imports"), owner, Map.of("source", "ZERODHA", "csv", originalCsv, "mapping", mapping))
+                .andExpect(status().isCreated()).andExpect(jsonPath("$.batch.duplicateRows").value(1));
+    }
+
+    @Test
+    void selectsAndImportsOneGrowwXlsTradeWorksheet() throws Exception {
+        var owner = person();
+        var code = "XLS" + UUID.randomUUID().toString().substring(0, 7).toUpperCase(java.util.Locale.ROOT);
+        assertEquals(0, count("investment_transactions", owner.id()));
+        assertEquals(0, count("import_batches", owner.id()));
+        MockMultipartFile file;
+        try (var book = new HSSFWorkbook(); var bytes = new ByteArrayOutputStream()) {
+            book.createSheet("Summary").createRow(0).createCell(0).setCellValue("Orders report");
+            for (var name : List.of("First trades", "Second trades")) {
+                var sheet = book.createSheet(name);
+                var headers = List.of("Stock Symbol", "Order Date", "Buy/Sell", "Executed Quantity", "Average Price", "Order ID", "Status");
+                var header = sheet.createRow(1);
+                for (int index = 0; index < headers.size(); index++) header.createCell(index).setCellValue(headers.get(index));
+                var cells = List.of(code, "06/01/2026", "BUY", "2", "95.2500", name, "COMPLETED");
+                var row = sheet.createRow(2);
+                for (int index = 0; index < cells.size(); index++) row.createCell(index).setCellValue(cells.get(index));
+            }
+            book.write(bytes);
+            file = new MockMultipartFile("file", "orders.xls", null, bytes.toByteArray());
+        }
+        var endpoint = API + "/imports/spreadsheet/mapping";
+        mvc.perform(multipart(endpoint).file(file).param("source", "GROWW").header("Authorization", "Bearer " + owner.token()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.sheets.length()").value(2))
+                .andExpect(jsonPath("$.sheet").doesNotExist()).andExpect(jsonPath("$.csv").doesNotExist());
+        var result = read(mvc.perform(multipart(endpoint).file(file).param("source", "GROWW").param("sheet", "2")
+                .header("Authorization", "Bearer " + owner.token())).andExpect(status().isOk())
+                .andExpect(jsonPath("$.sheet").value(2)).andExpect(jsonPath("$.rowNumbers[0]").value(3)));
+        assertTrue(result.get("csv").asText().contains("Second trades"));
+        assertFalse(result.get("csv").asText().contains("First trades"));
+        var preview = read(send(post(API + "/imports"), owner, Map.of("source", "GROWW", "csv", result.get("csv").asText(),
+                "mapping", result.get("mapping").get("suggested"), "stockExchange", "NSE"))
+                .andExpect(status().isCreated()).andExpect(jsonPath("$.rows[0].state").value("READY")));
+        var batch = preview.get("batch").get("id").asLong();
+        assertEquals(0, count("investment_transactions", owner.id()));
+        send(post(API + "/imports/" + batch + "/commit"), owner, null).andExpect(jsonPath("$.importedRows").value(1));
+        assertEquals(1, count("investment_transactions", owner.id()));
     }
 
     @Test

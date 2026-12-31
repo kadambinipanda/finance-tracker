@@ -4,7 +4,7 @@ import { Alert, Box, Button, Divider, Stack, TableCell, TableRow, Typography } f
 import { FileUploadOutlined } from '@mui/icons-material';
 import { useCatalog, useSession } from '../api';
 import { dateLabel, inr, label, number } from '../format';
-import { DataTable, numberOrNull, optionsFor, PageHeader, Panel, SelectField, StatusChip } from '../ui';
+import { DataTable, Field, numberOrNull, optionsFor, PageHeader, Panel, SelectField, StatusChip } from '../ui';
 import { ImportTemplates } from './ImportTemplates';
 import { ImportHistory } from './ImportHistory';
 
@@ -23,6 +23,10 @@ export function Imports() {
   const [source, setSource] = useState('GENERIC');
   const [file, setFile] = useState(null);
   const [csv, setCsv] = useState('');
+  const [password, setPassword] = useState('');
+  const [worksheets, setWorksheets] = useState([]);
+  const [worksheet, setWorksheet] = useState('');
+  const [worksheetRows, setWorksheetRows] = useState([]);
   const [headers, setHeaders] = useState([]);
   const [mapping, setMapping] = useState({});
   const [settings, setSettings] = useState({ accountId: '', incomeCategoryId: '', expenseCategoryId: '' });
@@ -35,16 +39,25 @@ export function Imports() {
   const accounts = useCatalog('/accounts');
   const categories = useCatalog('/categories');
   const isCash = source === 'GENERIC';
+  const isExcel = /\.xlsx?$/i.test(file?.name || '');
 
-  function reset() {
+  function clearMapping() {
     setCsv('');
     setHeaders([]);
     setMapping({});
-    setStockExchange('');
+    setWorksheetRows([]);
     setPreview(null);
     setCommitted(null);
     setError('');
     setRowPage(0);
+  }
+
+  function reset() {
+    clearMapping();
+    setPassword('');
+    setWorksheets([]);
+    setWorksheet('');
+    setStockExchange('');
   }
 
   async function run(action) {
@@ -61,12 +74,28 @@ export function Imports() {
 
   function mapColumns() {
     run(async () => {
-      if (file.size > 2_000_000) throw new Error('Select a CSV file under 2 MB.');
-      const contents = await file.text();
-      const result = await api('/imports/mapping', { method: 'POST', body: { source, csv: contents } });
-      setCsv(contents);
-      setHeaders(result.headers);
-      setMapping(result.suggested);
+      if (isExcel) {
+        if (file.size > 10_000_000) throw new Error('Choose an Excel tradebook under 10 MB.');
+        const body = new FormData();
+        body.append('file', file);
+        body.append('source', source);
+        if (password) body.append('password', password);
+        if (worksheet !== '') body.append('sheet', worksheet);
+        const result = await api('/imports/spreadsheet/mapping', { method: 'POST', body });
+        setWorksheets(result.sheets);
+        setWorksheet(result.sheet ?? '');
+        setWorksheetRows(result.rowNumbers);
+        setCsv(result.csv ?? '');
+        setHeaders(result.mapping?.headers ?? []);
+        setMapping(result.mapping?.suggested ?? {});
+      } else {
+        if (file.size > 2_000_000) throw new Error('Select a CSV file under 2 MB.');
+        const contents = await file.text();
+        const result = await api('/imports/mapping', { method: 'POST', body: { source, csv: contents } });
+        setCsv(contents);
+        setHeaders(result.headers);
+        setMapping(result.suggested);
+      }
       setPreview(null);
       setCommitted(null);
     });
@@ -94,20 +123,22 @@ export function Imports() {
   const duplicates = preview?.batch.duplicateRows || 0;
   const errors = preview ? preview.batch.totalRows - ready - duplicates : 0;
   return <>
-    <PageHeader title="Imports" description="Map columns and review a CSV before saving it to your ledger or portfolio.">
+    <PageHeader title="Imports" description="Map columns and review trades or transactions before saving them.">
       <Button component={Link} to="/imports/statement" variant="outlined">Import PDF or Excel statement</Button>
     </PageHeader>
     {(error || accounts.error || categories.error) && <Alert severity="error" sx={{ mb: 2 }}>{error || accounts.error || categories.error}</Alert>}
-    <Panel title="Choose a CSV file">
+    <Panel title={isCash ? 'Choose a CSV file' : 'Choose a tradebook'}>
       <Stack spacing={2} sx={{ px: 2.5, pb: 2.5 }}>
         <Box className="form-grid">
-          <SelectField label="CSV source" options={['GENERIC', 'ZERODHA', 'GROWW']} value={source}
-            onChange={(value) => { setSource(value); reset(); }} disabled={pending} required />
+          <SelectField label="Import source" options={['GENERIC', 'ZERODHA', 'GROWW']} value={source}
+            onChange={(value) => { if (value === 'GENERIC' && isExcel) setFile(null); setSource(value); reset(); }} disabled={pending} required />
           <Box className="actions">
             <Button component="label" variant="outlined" startIcon={<FileUploadOutlined />} disabled={pending}>
               Choose file
-              <input type="file" accept=".csv,text/csv" hidden onChange={(event) => {
-                setFile(event.target.files?.[0] || null);
+              <input type="file" accept={isCash ? '.csv,text/csv' : '.csv,.xls,.xlsx'} hidden onChange={(event) => {
+                if (!event.target.files?.length) return;
+                setFile(event.target.files[0]);
+                event.target.value = '';
                 reset();
               }} />
             </Button>
@@ -115,9 +146,15 @@ export function Imports() {
           </Box>
         </Box>
         {!isCash && <Typography variant="body2" color="text.secondary">
-          Use a CSV of completed trades. Finance Tracker can add stocks by symbol and exchange, and funds by AMFI scheme code or ISIN.
+          Use a CSV, XLS or XLSX of completed trades. Finance Tracker can add stocks by symbol and exchange, and funds by AMFI scheme code or ISIN.
         </Typography>}
-        <Box><Button variant="contained" disabled={!file || pending} onClick={mapColumns}>Map columns</Button></Box>
+        {isExcel && <Field label="Workbook password (if protected)" type="password" value={password}
+          onChange={setPassword} disabled={pending} autoComplete="off" />}
+        {worksheets.length > 1 && <SelectField label="Trade worksheet" value={worksheet}
+          options={worksheets.map((sheet) => ({ value: sheet.index, label: sheet.name }))}
+          onChange={(value) => { setWorksheet(value); clearMapping(); }} disabled={pending} />}
+        <Box><Button variant="contained" disabled={!file || pending || (worksheets.length > 1 && worksheet === '')}
+          onClick={mapColumns}>Map columns</Button></Box>
       </Stack>
     </Panel>
     {headers.length > 0 && <Box sx={{ mt: 2 }}>
@@ -163,7 +200,7 @@ export function Imports() {
           rows={preview.rows.slice(rowPage * 25, (rowPage + 1) * 25)} page={{ total: preview.rows.length, page: rowPage }}
           onPage={setRowPage} empty="No import rows"
           render={(row) => <TableRow key={row.number}>
-            <TableCell>{row.number}</TableCell>
+            <TableCell>{worksheetRows[row.number - 2] ?? row.number}</TableCell>
             <TableCell>{dateLabel(row.transaction?.date || row.investment?.date)}</TableCell>
             <TableCell>{row.transaction?.description || row.newInstrument?.name || row.code || '—'}</TableCell>
             <TableCell>{isCash ? inr(row.transaction?.amount) : number(row.investment?.units)}</TableCell>

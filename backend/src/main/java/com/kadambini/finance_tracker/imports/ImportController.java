@@ -15,6 +15,8 @@ import java.util.List;
 @RequestMapping("/api/v1/imports")
 class ImportController {
     private final ImportService imports;
+    record TradebookMapping(List<TradebookSpreadsheet.Worksheet> sheets, Integer sheet, String csv,
+                            List<Integer> rowNumbers, ImportService.Mapping mapping) {}
 
     ImportController(ImportService imports) {
         this.imports = imports;
@@ -23,6 +25,19 @@ class ImportController {
     @PostMapping("/mapping")
     ImportService.Mapping mapping(@Valid @RequestBody ImportService.Upload upload) {
         return imports.mapping(upload);
+    }
+
+    @PostMapping(path = "/spreadsheet/mapping", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    TradebookMapping tradebook(@RequestParam MultipartFile file, @RequestParam ImportService.Source source,
+                              @RequestParam(required = false) String password, @RequestParam(required = false) Integer sheet) {
+        if (file.isEmpty() || file.getSize() > 10_000_000) throw Api.invalid("Choose an Excel tradebook under 10 MB.");
+        try (var stream = file.getInputStream()) {
+            var result = TradebookSpreadsheet.read(stream, password, source, sheet);
+            var mapping = result.csv() == null ? null : imports.mapping(new ImportService.Upload(source, result.csv()));
+            return new TradebookMapping(result.sheets(), result.sheet(), result.csv(), result.rowNumbers(), mapping);
+        } catch (IOException exception) {
+            throw Api.invalid("The tradebook upload could not be read.");
+        }
     }
 
     @PostMapping

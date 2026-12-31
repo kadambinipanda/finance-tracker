@@ -20,8 +20,9 @@ import java.util.Locale;
 import java.util.Map;
 
 final class CsvFiles {
-    private static final int MAX_ROWS = 5000;
-    private static final int MAX_CHARS = 2_000_000;
+    static final int MAX_ROWS = 5000;
+    static final int MAX_CHARS = 2_000_000;
+    static final int MAX_COLUMNS = 100;
 
     private static final List<DateTimeFormatter> DATES = List.of("uuuu-M-d", "d/M/uuuu", "d-M-uuuu", "d.M.uuuu",
             "d/M/uu", "d-M-uu", "d.M.uu", "d-MMM-uuuu", "d-MMM-uu", "d MMM uuuu", "MMM d, uuuu")
@@ -42,7 +43,7 @@ final class CsvFiles {
         try (var parser = CSVFormat.DEFAULT.builder().setHeader().setSkipHeaderRecord(true)
                 .setIgnoreEmptyLines(true).setTrim(true).get().parse(new StringReader(csv))) {
             var headers = parser.getHeaderNames();
-            if (headers.isEmpty() || headers.size() > 100 || headers.stream().distinct().count() != headers.size()) {
+            if (headers.isEmpty() || headers.size() > MAX_COLUMNS || headers.stream().distinct().count() != headers.size()) {
                 throw Api.invalid("Provide a CSV header row with distinct column names.");
             }
             var rows = new ArrayList<CSVRecord>();

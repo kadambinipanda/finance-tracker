@@ -51,8 +51,8 @@ The frontend proxies `/api` to port 8080. Use `SERVER_PORT` and `API_PROXY_TARGE
 2. **Transactions.** Record income or an expense with an existing or custom category. Use **Transfer** to move money between two accounts. You can filter, update, or delete entries.
 3. **Budgets.** Set an expense category limit for a month. The status changes at 80% and when spending exceeds the limit.
 4. **Goals.** Enter a target, due date, expected return, and inflation. Add savings and monthly contributions and optionally link portions of existing accounts or holdings. Use **What-if planner** to vary the assumptions without saving.
-5. **Portfolio.** Add stocks by symbol and exchange, or mutual funds by AMFI scheme code. Record buys, sells, SIPs, and dividends. Enter stock prices in INR. The scheduled AMFI job runs at 02:00 UTC and saves published NAVs for schemes in the catalogue.
-6. **Imports.** Select a CSV, check the proposed mapping, preview the rows, then commit the ready rows. Broker imports add missing stocks and funds during commit. Re-uploading a committed file flags its recorded rows as duplicates.
+5. **Portfolio.** Add stocks by symbol and exchange, or mutual funds by AMFI scheme code. Record buys, sells, SIPs, and dividends. The scheduled AMFI job runs at 02:00 UTC and saves published NAVs for schemes in the catalogue.
+6. **Imports.** Select a bank CSV or a broker CSV, XLS or XLSX, check the proposed mapping, preview the rows, then commit the ready rows. Broker imports add missing stocks and funds during commit. Re-uploading a committed file flags its recorded rows as duplicates.
 7. **Dashboard.** Select a month to review the income and expenses trend, spending by category, and budget status. Net worth, current holdings, and upcoming goals are current snapshots.
 
 ## Bank statement imports
@@ -77,7 +77,7 @@ Date,Amount,Description
 2026-01-06,12500.00,Salary
 ```
 
-Zerodha and Groww imports create investment transactions from completed trades. Map date, side, units, and trade price or NAV. For stocks, map the trading symbol and exchange or choose a default exchange for rows without one. For mutual funds, map AMFI scheme code or ISIN. The app can also use a uniquely matching AMFI scheme name. The preview marks new instruments and flags ambiguous or incomplete rows. Optional trade reference IDs distinguish otherwise identical fills. Save an exported spreadsheet as CSV before uploading. [Zerodha Tradebook](https://support.zerodha.com/category/console/reports/other-queries/articles/where-can-i-see-all-the-trades-i-ve-taken-for-a-particular-period) · [Groww reports](https://groww.in/help/my-account/ma-others/where-can-i-get-the-transaction-history) · [AMFI NAV directory](https://www.amfiindia.com/net-asset-value)
+Zerodha and Groww imports create investment transactions from completed trades. Choose the broker and upload its CSV, XLS or XLSX report. Enter the workbook password if it is protected. If the workbook has several trade worksheets, choose the one you want to import. Map date, side, units, and trade price or NAV. For stocks, map the trading symbol and exchange or choose a default exchange for rows without one. For mutual funds, map AMFI scheme code or ISIN. The app can also use a uniquely matching AMFI scheme name. The preview marks new instruments and flags ambiguous or incomplete rows. Optional trade reference IDs distinguish otherwise identical fills. [Zerodha Tradebook](https://support.zerodha.com/category/console/reports/other-queries/articles/where-can-i-see-all-the-trades-i-ve-taken-for-a-particular-period) · [Groww reports](https://groww.in/help/my-account/ma-others/where-can-i-get-the-transaction-history) · [AMFI NAV directory](https://www.amfiindia.com/net-asset-value)
 
 ### Portfolio tax
 
