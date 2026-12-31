@@ -138,7 +138,7 @@ class ImportService {
                     input.expenseCategoryId()));
         }
 
-        var catalogue = cash ? null : new BrokerInstruments(instruments, amfi, csv.records().stream()
+        var catalogue = cash ? null : new BrokerInstruments(user, instruments, amfi, csv.records().stream()
                 .filter(CSVRecord::isConsistent).map(row -> BrokerInstruments.reference(row, input.mapping())).toList(), input.stockExchange());
         var parsed = new ArrayList<Row>();
         for (CSVRecord row : csv.records()) {
@@ -262,7 +262,20 @@ class ImportService {
     }
 
     private int commitCsv(long user, Batch batch, List<Row> candidates) {
-        if (batch.source() != Source.GENERIC) candidates = resolveInstruments(batch.source(), candidates);
+        if (batch.source() != Source.GENERIC) {
+            candidates = resolveInstruments(batch.source(), candidates);
+            var isins = candidates.stream().map(row -> row.investment().stockIsin())
+                    .filter(Objects::nonNull).collect(Collectors.toSet());
+            var positions = instruments.importedStockPositions(user, isins);
+            for (var row : candidates) {
+                var trade = row.investment();
+                if (trade.stockIsin() == null) continue;
+                var previous = positions.getOrDefault(trade.stockIsin(), List.of());
+                if (!previous.isEmpty() && !previous.equals(List.of(trade.instrumentId()))) {
+                    throw Api.conflict("The holding for a stock changed. Preview the file again before committing.");
+                }
+            }
+        }
         var seen = new HashSet<>(existing(user, batch.source(), hashes(candidates)));
         var ready = candidates.stream().filter(row -> seen.add(row.hash())).toList();
         if (batch.source() == Source.GENERIC && !ready.isEmpty()) {
@@ -287,8 +300,7 @@ class ImportService {
         return candidates.stream().map(row -> {
             if (row.newInstrument() == null) return row;
             var instrument = resolved.get(row.newInstrument().key());
-            var trade = row.investment();
-            var investment = new PortfolioService.Input(instrument.id(), trade.type(), trade.units(), trade.price(), trade.fees(), trade.date());
+            var investment = row.investment().withInstrument(instrument.id());
             return new Row(row.number(), State.READY, null, null, investment, instrument.code(),
                     tradeHash(source, investment, row.tradeReference()));
         }).toList();
@@ -492,9 +504,12 @@ class ImportService {
         var price = CsvFiles.number(CsvFiles.value(row, map, "price"));
         var fee = CsvFiles.value(row, map, "fees");
         var date = CsvFiles.date(CsvFiles.value(row, map, "date"));
-        var resolved = catalogue.resolve(BrokerInstruments.reference(row, map));
+        var instrument = BrokerInstruments.reference(row, map);
+        var resolved = catalogue.resolve(instrument);
+        var execution = instrument.stockVenue() && !instrument.mightBeFund()
+                ? InstrumentService.Exchange.valueOf(instrument.exchange()) : null;
         var investment = portfolio.normalize(new PortfolioService.Input(resolved.id(), side, units, price,
-                fee.isBlank() ? Money.ZERO : CsvFiles.number(fee), date));
+                fee.isBlank() ? Money.ZERO : CsvFiles.number(fee), date, instrument.stockIsin(), execution));
         var reference = CsvFiles.value(row, map, "externalId");
         return new Row(number, State.READY, null, null, investment, resolved.code(), tradeHash(input.source(), investment, reference),
                 null, null, resolved.proposed(), resolved.proposed() == null ? null : reference);

@@ -26,7 +26,12 @@ import java.util.stream.Collectors;
 @Service
 public class PortfolioService {
     public record Input(@NotNull Long instrumentId, @NotNull PortfolioMath.Side type, @NotNull BigDecimal units,
-                        @NotNull BigDecimal price, @NotNull BigDecimal fees, @NotNull LocalDate date) {}
+                        @NotNull BigDecimal price, @NotNull BigDecimal fees, @NotNull LocalDate date,
+                        String stockIsin, InstrumentService.Exchange executionExchange) {
+        public Input withInstrument(long id) {
+            return new Input(id, type, units, price, fees, date, stockIsin, executionExchange);
+        }
+    }
 
     public record Investment(long id, long instrumentId, PortfolioMath.Side type, BigDecimal units,
                              BigDecimal price, BigDecimal fees, LocalDate date) {
@@ -78,7 +83,12 @@ public class PortfolioService {
                 || input.units().compareTo(new BigDecimal("10000000000000")) >= 0) {
             throw Api.invalid("Use a valid past or current date and positive units with up to 6 decimal places.");
         }
-        var price = Money.positive(input.price());
+        var price = input.price().stripTrailingZeros();
+        if (price.signum() <= 0 || price.scale() > 6 || price.compareTo(new BigDecimal("1000000000000000")) >= 0) {
+            throw Api.invalid("Use a positive trade price with up to 15 whole digits and 6 decimal places.");
+        }
+        // Keep the original fingerprint for prices already accepted before the precision change.
+        price = price.setScale(Math.max(4, price.scale()));
         var fees = Money.signed(input.fees());
         if (fees.signum() < 0 || (input.type() == PortfolioMath.Side.SELL || input.type() == PortfolioMath.Side.DIVIDEND)
                 && fees.compareTo(input.units().multiply(price)) > 0) {
@@ -87,7 +97,8 @@ public class PortfolioService {
         if (Money.round(input.units().multiply(price)).signum() == 0) {
             throw Api.invalid("The transaction value rounds to zero.");
         }
-        return new Input(input.instrumentId(), input.type(), input.units().setScale(6), price, fees, input.date());
+        return new Input(input.instrumentId(), input.type(), input.units().setScale(6), price, fees, input.date(),
+                input.stockIsin(), input.executionExchange());
     }
 
     public String fingerprint(Input input) {
@@ -135,12 +146,14 @@ public class PortfolioService {
         var value = normalize(input);
         return db.sql("""
                 INSERT INTO investment_transactions (user_id, instrument_id, type, units, price, fees,
-                    txn_date, dedupe_hash, import_batch_id)
-                VALUES (:user, :instrument, :type, :units, :price, :fees, :date, :hash, :batch)
+                    txn_date, dedupe_hash, import_batch_id, stock_isin, execution_exchange)
+                VALUES (:user, :instrument, :type, :units, :price, :fees, :date, :hash, :batch, :isin, :exchange)
                 RETURNING
                 """ + COLUMNS).param("user", user).param("instrument", value.instrumentId())
                 .param("type", value.type().name()).param("units", value.units()).param("price", value.price())
                 .param("fees", value.fees()).param("date", value.date()).param("hash", hash).param("batch", batch)
+                .param("isin", value.stockIsin())
+                .param("exchange", value.executionExchange() == null ? null : value.executionExchange().name())
                 .query(Investment.class).single();
     }
 
@@ -198,13 +211,18 @@ public class PortfolioService {
                         entry -> Money.round(entry.getValue().multiply(quotes.get(entry.getKey()).price()))));
     }
 
-    private Report report(long user, boolean calculateReturns) {
-        var trades = db.sql("SELECT " + COLUMNS + """
-                 FROM investment_transactions WHERE user_id = :user ORDER BY instrument_id, txn_date, id
-                """).param("user", user).query(Investment.class).list().stream()
+    Map<Long, List<Investment>> investmentsThrough(long user, LocalDate cutoff) {
+        return db.sql("SELECT " + COLUMNS + """
+                 FROM investment_transactions WHERE user_id = :user AND txn_date <= :cutoff
+                 ORDER BY instrument_id, txn_date, id
+                """).param("user", user).param("cutoff", cutoff).query(Investment.class).list().stream()
                 .collect(Collectors.groupingBy(Investment::instrumentId, LinkedHashMap::new, Collectors.toList()));
-        var catalogue = instruments.byIds(trades.keySet());
+    }
+
+    private Report report(long user, boolean calculateReturns) {
         var today = LocalDate.now(ZoneOffset.UTC);
+        var trades = investmentsThrough(user, today);
+        var catalogue = instruments.byIds(trades.keySet());
         var quotes = quotes(user, catalogue.values(), today);
         var holdings = new ArrayList<Holding>();
         var flows = new ArrayList<Xirr.CashFlow>();
@@ -243,7 +261,7 @@ public class PortfolioService {
                 calculateReturns && missingPrices == 0 ? xirr(flows) : null, missingPrices));
     }
 
-    private Map<Long, PriceProvider.Quote> quotes(long user, Collection<InstrumentService.Instrument> catalogue,
+    Map<Long, PriceProvider.Quote> quotes(long user, Collection<InstrumentService.Instrument> catalogue,
                                                    LocalDate today) {
         return prices.stream().flatMap(provider -> {
             var ids = catalogue.stream().filter(item -> item.type() == provider.type())
@@ -253,7 +271,7 @@ public class PortfolioService {
         }).collect(Collectors.toMap(PriceProvider.Quote::instrumentId, Function.identity()));
     }
 
-    private BigDecimal xirr(List<Xirr.CashFlow> flows) {
+    BigDecimal xirr(List<Xirr.CashFlow> flows) {
         return Xirr.calculate(flows).map(rate -> rate.movePointRight(2).setScale(2, RoundingMode.HALF_UP)).orElse(null);
     }
 

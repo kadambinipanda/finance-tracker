@@ -28,6 +28,7 @@ services:
       FRONTEND_ORIGIN: ${FRONTEND_ORIGIN:-http://localhost:5173}
       APP_INVITE_ONLY: ${APP_INVITE_ONLY:-false}
       APP_OWNER_EMAIL: ${APP_OWNER_EMAIL:-}
+      DALALOS_API_KEY: ${DALALOS_API_KEY:-}
     depends_on:
       db:
         condition: service_healthy

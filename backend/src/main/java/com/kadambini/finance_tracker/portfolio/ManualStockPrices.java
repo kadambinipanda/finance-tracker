@@ -31,9 +31,18 @@ class ManualStockPrices implements PriceProvider {
     @Override
     public List<Quote> latest(long user, List<Long> ids, LocalDate asOf) {
         return db.sql("""
+                WITH overrides AS (
+                    SELECT DISTINCT ON (instrument_id) instrument_id, price_date, price, true AS manual
+                    FROM manual_stock_prices WHERE user_id = :user AND instrument_id IN (:ids) AND price_date <= :asOf
+                    ORDER BY instrument_id, price_date DESC
+                ), market AS (
+                    SELECT DISTINCT ON (instrument_id) instrument_id, price_date, price, false AS manual
+                    FROM price_history WHERE instrument_id IN (:ids) AND price_date <= :asOf
+                    ORDER BY instrument_id, price_date DESC
+                )
                 SELECT DISTINCT ON (instrument_id) instrument_id, price_date AS date, price
-                FROM manual_stock_prices WHERE user_id = :user AND instrument_id IN (:ids) AND price_date <= :asOf
-                ORDER BY instrument_id, price_date DESC
+                FROM (SELECT * FROM overrides UNION ALL SELECT * FROM market) AS quotes
+                ORDER BY instrument_id, price_date DESC, manual DESC
                 """).param("user", user).param("ids", ids).param("asOf", asOf).query(Quote.class).list();
     }
 

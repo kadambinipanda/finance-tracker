@@ -9,12 +9,14 @@ import com.kadambini.finance_tracker.portfolio.InstrumentService.Key;
 import com.kadambini.finance_tracker.portfolio.InstrumentService.Type;
 import org.apache.commons.csv.CSVRecord;
 
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 final class BrokerInstruments {
     record Reference(String symbol, String schemeCode, String isin, String name, String exchange, String segment) {
@@ -32,6 +34,11 @@ final class BrokerInstruments {
         boolean mightBeFund() {
             return fundMarked() || (exchange.isEmpty() && !isTicker(symbol) && (!name.isEmpty() || !symbol.isEmpty()));
         }
+
+        String stockIsin() {
+            return stockVenue() && !mightBeFund() && !UNSUPPORTED.contains(segment) && isTicker(symbol)
+                    && isin.matches("IN[A-Z0-9]{10}") ? isin : null;
+        }
     }
 
     record Resolved(long id, String code, InstrumentService.Input proposed) {}
@@ -39,11 +46,14 @@ final class BrokerInstruments {
     private static final Set<String> UNSUPPORTED = Set.of("NFO", "BFO", "FNO", "F&O", "FO", "FUTURES", "OPTIONS",
             "DERIVATIVES", "COMMODITY", "CURRENCY", "MCX", "CDS");
     private final Map<String, List<Instrument>> existing;
+    private final Map<String, Reference> stockListings;
+    private final Map<String, List<Long>> importedPositions;
     private final Map<Key, Long> pending = new HashMap<>();
     private final AmfiDirectory.Snapshot directory;
     private final Exchange defaultExchange;
 
-    BrokerInstruments(InstrumentService instruments, AmfiDirectory amfi, List<Reference> references, Exchange defaultExchange) {
+    BrokerInstruments(long user, InstrumentService instruments, AmfiDirectory amfi, List<Reference> references,
+                      Exchange defaultExchange) {
         this.defaultExchange = defaultExchange;
         this.directory = references.stream().anyMatch(Reference::mightBeFund) ? amfi.snapshot() : null;
         var codes = new HashSet<String>();
@@ -53,6 +63,16 @@ final class BrokerInstruments {
             if (reference.mightBeFund()) findFunds(reference).forEach(fund -> codes.add(fund.code()));
         }
         this.existing = instruments.byCodes(codes);
+        this.stockListings = references.stream().filter(ref -> ref.stockIsin() != null)
+                .sorted(Comparator.comparing((Reference ref) -> !hasListing(ref))
+                        .thenComparing(ref -> !ref.exchange().equals("NSE")).thenComparing(Reference::symbol))
+                .collect(Collectors.toMap(Reference::stockIsin, ref -> ref, (first, other) -> first));
+        this.importedPositions = instruments.importedStockPositions(user, stockListings.keySet());
+    }
+
+    private boolean hasListing(Reference ref) {
+        return existing.getOrDefault(ref.symbol(), List.of()).stream().anyMatch(instrument ->
+                instrument.type() == Type.STOCK && instrument.exchange().name().equals(ref.exchange()));
     }
 
     static Reference reference(CSVRecord row, Map<String, String> mapping) {
@@ -97,6 +117,15 @@ final class BrokerInstruments {
             var matches = existing.getOrDefault(ref.symbol(), List.of());
             if (matches.size() == 1) return found(matches.getFirst());
             throw new IllegalArgumentException("Map the stock exchange column or select a default stock exchange for this file.");
+        }
+        var isin = ref.stockIsin();
+        if (isin != null) {
+            var previous = importedPositions.getOrDefault(isin, List.of());
+            if (previous.size() > 1) throw new IllegalArgumentException("More than one holding matches this stock ISIN.");
+            if (previous.size() == 1) return new Resolved(previous.getFirst(), ref.symbol(), null);
+            // Holdings follow the security's ISIN. The original execution exchange stays on each trade.
+            ref = stockListings.get(isin);
+            exchange = Exchange.valueOf(ref.exchange());
         }
         var assetClass = ref.isin().startsWith("INF") ? AssetClass.OTHER : AssetClass.EQUITY;
         return useOrStage(new InstrumentService.Input(Type.STOCK, ref.symbol(), displayName(ref, ref.symbol()), exchange, assetClass));

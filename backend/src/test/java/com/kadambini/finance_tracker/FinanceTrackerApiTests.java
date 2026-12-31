@@ -240,6 +240,16 @@ class FinanceTrackerApiTests {
         send(get(API + "/portfolio/holdings"), first, null).andExpect(jsonPath("$.items[0].currentValue").value("1200.0000"));
         send(get(API + "/portfolio/summary"), second, null).andExpect(jsonPath("$.currentValue").value("0.0000"))
                 .andExpect(jsonPath("$.missingPrices").value(1));
+        assertEquals(0, db.sql("SELECT COUNT(*) FROM price_history WHERE instrument_id = :id")
+                .param("id", instrument).query(Integer.class).single());
+        db.sql("INSERT INTO price_history (instrument_id, price_date, price) VALUES (:id, DATE '2026-01-04', 110)")
+                .param("id", instrument).update();
+        send(get(API + "/portfolio/holdings"), first, null).andExpect(jsonPath("$.items[0].currentValue").value("1200.0000"));
+        send(get(API + "/portfolio/holdings"), second, null).andExpect(jsonPath("$.items[0].currentValue").value("550.0000"));
+        db.sql("INSERT INTO price_history (instrument_id, price_date, price) VALUES (:id, DATE '2026-01-05', 125)")
+                .param("id", instrument).update();
+        send(get(API + "/portfolio/holdings"), first, null).andExpect(jsonPath("$.items[0].priceDate").value("2026-01-05"))
+                .andExpect(jsonPath("$.items[0].currentValue").value("1250.0000"));
         send(put(API + "/portfolio/targets"), first, Map.of("targets",
                 List.of(Map.of("assetClass", "EQUITY", "targetPercent", "100", "driftThreshold", "5"))))
                 .andExpect(status().isOk());
@@ -330,6 +340,91 @@ class FinanceTrackerApiTests {
         assertEquals(2, count("investment_transactions", owner.id()));
         send(get(API + "/portfolio/holdings"), owner, null).andExpect(status().isOk())
                 .andExpect(jsonPath("$.total").value(2));
+    }
+
+    @Test
+    void calculatesFinancialYearReturnsWithOpeningAndClosingPrices() throws Exception {
+        var owner = person();
+        long instrument = stock(owner, "FY" + UUID.randomUUID().toString().substring(0, 8));
+        var path = API + "/portfolio/returns";
+        assertEquals(0, count("investment_transactions", owner.id()));
+        assertEquals(0, db.sql("SELECT COUNT(*) FROM price_history WHERE instrument_id = :id")
+                .param("id", instrument).query(Integer.class).single());
+        send(post(API + "/investments"), owner, Map.of("instrumentId", instrument, "type", "BUY",
+                "date", "2025-03-01", "units", "10", "price", "80", "fees", "0"))
+                .andExpect(status().isCreated());
+        send(post(API + "/investments"), owner, Map.of("instrumentId", instrument, "type", "BUY",
+                "date", "2025-04-01", "units", "5", "price", "100", "fees", "0"))
+                .andExpect(status().isCreated());
+        send(post(API + "/investments"), owner, Map.of("instrumentId", instrument, "type", "DIVIDEND",
+                "date", "2026-03-31", "units", "1", "price", "50", "fees", "0"))
+                .andExpect(status().isCreated());
+        send(post(API + "/investments"), owner, Map.of("instrumentId", instrument, "type", "SELL",
+                "date", "2026-04-01", "units", "15", "price", "101", "fees", "0"))
+                .andExpect(status().isCreated());
+        assertEquals(4, count("investment_transactions", owner.id()));
+        db.sql("""
+                INSERT INTO price_history (instrument_id, price_date, price)
+                VALUES (:id, DATE '2025-03-28', 100), (:id, DATE '2026-04-01', 101)
+                """).param("id", instrument).update();
+
+        send(get(path).param("year", "2025"), owner, null).andExpect(status().isOk())
+                .andExpect(jsonPath("$.opening.value").value("1000.0000"))
+                .andExpect(jsonPath("$.breakdown.realized").value("0.0000"))
+                .andExpect(jsonPath("$.breakdown.investments[0].unrealized").doesNotExist())
+                .andExpect(jsonPath("$.missingPrices[0].asOf").value("2026-03-31"));
+        db.sql("INSERT INTO price_history (instrument_id, price_date, price) VALUES (:id, DATE '2026-03-30', 120)")
+                .param("id", instrument).update();
+        send(get(path).param("year", "2025"), owner, null).andExpect(status().isOk())
+                .andExpect(jsonPath("$.closing.value").value("1800.0000"))
+                .andExpect(jsonPath("$.closing.latestPriceDate").value("2026-03-30"))
+                .andExpect(jsonPath("$.gain").value("350.0000"))
+                .andExpect(jsonPath("$.breakdown.investments[0].instrumentId").value(instrument))
+                .andExpect(jsonPath("$.breakdown.investments[0].realized").value("0.0000"))
+                .andExpect(jsonPath("$.breakdown.investments[0].unrealized").value("300.0000"))
+                .andExpect(jsonPath("$.breakdown.investments[0].dividends").value("50.0000"))
+                .andExpect(jsonPath("$.breakdown.investments[0].total").value("350.0000"))
+                .andExpect(jsonPath("$.xirrPercent").value("23.40"))
+                .andExpect(jsonPath("$.missingPrices").isEmpty());
+        send(get(path).param("year", "2025"), person(), null).andExpect(status().isOk())
+                .andExpect(jsonPath("$.closing.value").value("0.0000"))
+                .andExpect(jsonPath("$.breakdown.investments").isEmpty());
+    }
+
+    @Test
+    void importsPrecisePricesAndMatchesStockTradesAcrossExchangesByIsin() throws Exception {
+        var owner = person();
+        var code = "CROSS" + UUID.randomUUID().toString().substring(0, 7).toUpperCase(java.util.Locale.ROOT);
+        var isin = "INE000A01001";
+        var header = "symbol,isin,trade_date,trade_type,quantity,price,exchange,trade_id\n";
+        var purchase = code + "," + isin + ",2026-01-05,buy,2.000000,100.123456,NSE,P1\n";
+        var sale = code + "," + isin + ",2026-01-06,sell,1.000000,110.120000,BSE,S1\n";
+        var csv = header + purchase + sale;
+        var suggestion = read(send(post(API + "/imports/mapping"), owner, Map.of("source", "ZERODHA", "csv", csv)))
+                .get("suggested");
+        var importPath = API + "/imports";
+        var input = Map.of("source", "ZERODHA", "csv", csv, "mapping", suggestion);
+        assertEquals(0, count("investment_transactions", owner.id()));
+        assertEquals(0, db.sql("SELECT COUNT(*) FROM instruments WHERE code = :code")
+                .param("code", code).query(Integer.class).single());
+        long batch = read(send(post(importPath), owner, input).andExpect(status().isCreated())
+                .andExpect(jsonPath("$.rows[0].state").value("READY"))
+                .andExpect(jsonPath("$.rows[1].state").value("READY"))).get("batch").get("id").asLong();
+        assertEquals(0, count("investment_transactions", owner.id()));
+        send(post(importPath + "/" + batch + "/commit"), owner, null)
+                .andExpect(jsonPath("$.importedRows").value(2));
+        var trades = db.sql("""
+                SELECT instrument_id, price, execution_exchange FROM investment_transactions
+                WHERE user_id = :user AND stock_isin = :isin ORDER BY txn_date
+                """).param("user", owner.id()).param("isin", isin).query((row, index) ->
+                List.of(row.getLong("instrument_id"), row.getBigDecimal("price"), row.getString("execution_exchange"))).list();
+        assertEquals(2, trades.size());
+        assertEquals(trades.getFirst().getFirst(), trades.getLast().getFirst());
+        assertEquals(new BigDecimal("100.123456"), trades.getFirst().get(1));
+        assertEquals("NSE", trades.getFirst().get(2));
+        assertEquals("BSE", trades.getLast().get(2));
+        send(post(importPath), owner, Map.of("source", "ZERODHA", "csv", header + sale, "mapping", suggestion))
+                .andExpect(status().isCreated()).andExpect(jsonPath("$.rows[0].state").value("DUPLICATE"));
     }
 
     @Test

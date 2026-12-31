@@ -4,7 +4,9 @@ import com.kadambini.finance_tracker.common.Money;
 
 import java.math.BigDecimal;
 import java.math.MathContext;
+import java.math.RoundingMode;
 import java.time.LocalDate;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -19,6 +21,9 @@ public final class PortfolioMath {
 
     public record Position(BigDecimal units, BigDecimal costBasis, BigDecimal averageCost,
                            BigDecimal totalBought, BigDecimal cashReceived, List<Xirr.CashFlow> flows) {}
+
+    record PeriodGain(BigDecimal realized, BigDecimal unrealized, BigDecimal dividends, BigDecimal total) {}
+    private record Lot(BigDecimal units, BigDecimal cost) {}
 
     public static Position position(List<Trade> trades) {
         BigDecimal units = BigDecimal.ZERO.setScale(6);
@@ -57,6 +62,46 @@ public final class PortfolioMath {
         }
         BigDecimal average = units.signum() == 0 ? Money.ZERO : Money.round(basis.divide(units, MC));
         return new Position(units, Money.round(basis), average, bought, received, List.copyOf(flows));
+    }
+
+    static PeriodGain periodGain(BigDecimal openingUnits, BigDecimal openingValue, List<Trade> trades,
+                                 BigDecimal closingValue) {
+        var lots = new ArrayDeque<Lot>();
+        // Earlier gains belong to the preceding period. Rebase those shares to the opening market value.
+        if (openingUnits.signum() > 0) lots.add(new Lot(openingUnits, openingValue));
+        var realized = Money.ZERO;
+        var dividends = Money.ZERO;
+        for (var trade : trades) {
+            var gross = trade.units().multiply(trade.price());
+            switch (trade.type()) {
+                case BUY, SIP -> lots.addLast(new Lot(trade.units(), Money.round(gross.add(trade.fees()))));
+                case SELL -> {
+                    var cost = removeLots(lots, trade.units());
+                    realized = realized == null || cost == null ? null : realized.add(Money.round(gross.subtract(trade.fees())).subtract(cost));
+                }
+                case DIVIDEND -> dividends = dividends.add(Money.round(gross.subtract(trade.fees())));
+            }
+        }
+        var knownCost = lots.stream().allMatch(lot -> lot.cost() != null);
+        var unrealized = closingValue == null || !knownCost ? null
+                : closingValue.subtract(lots.stream().map(Lot::cost).reduce(Money.ZERO, BigDecimal::add));
+        var total = realized == null || unrealized == null ? null : realized.add(unrealized).add(dividends);
+        return new PeriodGain(realized, unrealized, dividends, total);
+    }
+
+    private static BigDecimal removeLots(ArrayDeque<Lot> lots, BigDecimal units) {
+        BigDecimal cost = Money.ZERO;
+        while (units.signum() > 0) {
+            var lot = lots.removeFirst();
+            var sold = units.min(lot.units());
+            var soldCost = lot.cost() == null ? null : lot.cost().multiply(sold).divide(lot.units(), 4, RoundingMode.HALF_UP);
+            cost = cost == null || soldCost == null ? null : cost.add(soldCost);
+            units = units.subtract(sold);
+            if (sold.compareTo(lot.units()) < 0) {
+                lots.addFirst(new Lot(lot.units().subtract(sold), soldCost == null ? null : lot.cost().subtract(soldCost)));
+            }
+        }
+        return cost;
     }
 
     public static BigDecimal percent(BigDecimal value, BigDecimal total) {

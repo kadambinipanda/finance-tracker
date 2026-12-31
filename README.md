@@ -14,6 +14,8 @@ Open [Finance Tracker](http://localhost:5173) and create an account. PostgreSQL 
 
 Compose binds to loopback by default. For shared access, set `FRONTEND_ORIGIN` to the HTTPS origin and terminate HTTPS at the reverse proxy.
 
+For automatic stock closing prices on a personal deployment, add `DALALOS_API_KEY` to the local `.env` and recreate the backend container with `docker compose up -d backend`. The backend refreshes held stocks at startup and at 9:30 p.m. India time on weekdays. **Portfolio → Refresh prices** runs an on-demand refresh. The quote date is the trading date reported by the feed. On the same date, a price you entered takes precedence. [DalalOS API setup](https://dalalos.in/docs/python-quickstart)
+
 ## Private access and invitations
 
 For a private pilot, connect the host and your phone or laptop to the same Tailscale network, then run `tailscale serve --bg http://127.0.0.1:5173` on the host. Open the HTTPS address from `tailscale serve status` on a connected device. Set `FRONTEND_ORIGIN` to include that exact HTTPS origin. The setting also accepts comma-separated origins if you use the same tracker from localhost. The PC needs to stay awake and Docker needs to be running when you use the remote address. The Compose containers restart when Docker starts, unless you stopped them. [Tailscale Serve instructions](https://tailscale.com/docs/features/tailscale-serve)

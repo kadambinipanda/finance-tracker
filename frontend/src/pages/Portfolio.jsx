@@ -1,7 +1,10 @@
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Alert, Box, Button, LinearProgress, Stack, TableCell, TableRow, Typography } from '@mui/material';
-import { AddOutlined } from '@mui/icons-material';
+import {
+  Alert, Box, Button, ButtonBase, Dialog, DialogActions, DialogContent, DialogTitle, LinearProgress,
+  Stack, Table, TableBody, TableCell, TableContainer, TableFooter, TableHead, TableRow, Typography,
+} from '@mui/material';
+import { AddOutlined, ChevronRightRounded } from '@mui/icons-material';
 import { endpoint, useCatalog, useRemote, useSession } from '../api';
 import { dateLabel, inr, label, number, percent, today } from '../format';
 import { DataTable, Field, FormDialog, PageHeader, Panel, RemoteState, SelectField, setField } from '../ui';
@@ -130,9 +133,147 @@ function Suggestions({ targets }) {
   </Panel>;
 }
 
+const rupeeAmount = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', maximumFractionDigits: 2 });
+const gainAmount = (amount) => amount == null ? '—' : rupeeAmount.format(amount);
+const gainColor = (amount) => Number(amount) < 0 ? 'error.main' : Number(amount) > 0 ? 'success.dark' : 'text.primary';
+
+function GainBreakdownDialog({ report, onClose }) {
+  const { breakdown } = report;
+  const showDividends = Number(breakdown.dividends) !== 0;
+  const columns = ['Realized', 'Unrealized', ...(showDividends ? ['Dividends'] : []), 'Total'];
+  function amounts(row) {
+    return [row.realized, row.unrealized, ...(showDividends ? [row.dividends] : []), row.total].map((amount, index) =>
+      <TableCell key={columns[index]} align="right" sx={{ color: gainColor(amount), whiteSpace: 'nowrap' }}>
+        {gainAmount(amount)}
+      </TableCell>);
+  }
+  return <Dialog open onClose={onClose} fullWidth maxWidth="md" aria-labelledby="financial-year-gain-title">
+    <DialogTitle id="financial-year-gain-title">Gain or loss by investment</DialogTitle>
+    <DialogContent>
+      <Stack spacing={1.5}>
+        <Typography variant="body2" color="text.secondary">{dateLabel(report.start)} to {dateLabel(report.end)}</Typography>
+        <Typography variant="body2" color="text.secondary">
+          Realized gains and losses match sales to the oldest shares first. Shares held at the start of the year use their opening value.
+          Unrealized gains and losses use the closing value of the remaining shares.
+        </Typography>
+        {report.missingPrices.length > 0 && <Alert severity="info">Amounts that need a historical price or NAV are shown as a dash.</Alert>}
+        <TableContainer>
+          <Table size="small" aria-label="Realized and unrealized gain or loss in rupees">
+            <TableHead><TableRow><TableCell>Investment</TableCell>
+              {columns.map((title) => <TableCell key={title} align="right">{title}</TableCell>)}
+            </TableRow></TableHead>
+            <TableBody>{breakdown.investments.map((row) => <TableRow key={row.instrumentId}>
+              <TableCell component="th" scope="row">
+                <Typography variant="subtitle2">{row.code}{row.exchange && ' · ' + row.exchange}</Typography>
+                {row.name !== row.code && <Typography variant="caption" color="text.secondary">{row.name}</Typography>}
+              </TableCell>
+              {amounts(row)}
+            </TableRow>)}</TableBody>
+            <TableFooter><TableRow sx={{ '& .MuiTableCell-root': { fontWeight: 700, fontSize: 'inherit' } }}>
+              <TableCell component="th" scope="row">Portfolio total</TableCell>
+              {amounts({ ...breakdown, total: report.gain })}
+            </TableRow></TableFooter>
+          </Table>
+        </TableContainer>
+      </Stack>
+    </DialogContent>
+    <DialogActions><Button onClick={onClose} autoFocus>Close</Button></DialogActions>
+  </Dialog>;
+}
+
+function FinancialYearReturns({ revision }) {
+  const { api } = useSession();
+  const [calendarYear, calendarMonth] = today().split('-').map(Number);
+  const currentYear = calendarMonth < 4 ? calendarYear - 1 : calendarYear;
+  const [year, setYear] = useState(currentYear - 1);
+  const [input, setInput] = useState(String(year));
+  const [loadingPrices, setLoadingPrices] = useState(false);
+  const [notice, setNotice] = useState(null);
+  const [showBreakdown, setShowBreakdown] = useState(false);
+  const remote = useRemote(endpoint('/portfolio/returns', { year, revision }));
+  const report = remote.data?.year === year ? remote.data : null;
+  const missing = report?.missingPrices ?? [];
+
+  function viewYear(event) {
+    event.preventDefault();
+    setNotice(null);
+    setShowBreakdown(false);
+    setYear(Number(input));
+  }
+
+  async function fetchPrices() {
+    setLoadingPrices(true);
+    setNotice(null);
+    try {
+      const result = await api(endpoint('/portfolio/returns/prices', { year }), { method: 'POST' });
+      if (result.tryAgain) {
+        setNotice({ severity: 'info', text: 'Available prices were saved. Try again in a minute for the remaining stocks.' });
+      } else if (result.report.missingPrices.some((price) => price.type === 'STOCK')) {
+        setNotice({ severity: 'info', text: 'Some historical stock prices are still unavailable from the feed.' });
+      }
+    } catch (failure) {
+      setNotice({ severity: 'error', text: failure.message });
+    } finally {
+      remote.refresh();
+      setLoadingPrices(false);
+    }
+  }
+
+  return <Panel title="Financial-year returns">
+    <Stack spacing={2} sx={{ px: 2.5, pb: 2.5 }}>
+      <Box component="form" onSubmit={viewYear} className="actions">
+        <Field label="Financial year starting April" type="number" value={input} onChange={setInput} required
+          slotProps={{ htmlInput: { min: 1900, max: currentYear, step: 1 } }} />
+        <Button type="submit" variant="outlined" disabled={loadingPrices}>View year</Button>
+        {missing.some((price) => price.type === 'STOCK') && <Button variant="outlined" onClick={fetchPrices}
+          disabled={loadingPrices || remote.loading}>{loadingPrices ? 'Fetching historical prices…' : 'Fetch historical prices'}</Button>}
+      </Box>
+      {notice && <Alert severity={notice.severity}>{notice.text}</Alert>}
+      <RemoteState {...remote} hasData={Boolean(report)}>
+        {report && <>
+          <Typography variant="body2" color="text.secondary">{dateLabel(report.start)} to {dateLabel(report.end)}</Typography>
+          <Box className="card-grid">
+            <Box><Typography className="metric-label">XIRR (annualized)</Typography>
+              <Typography variant="h6">{percent(report.xirrPercent)}</Typography></Box>
+            <Box>
+              <Typography className="metric-label">Gain or loss</Typography>
+              {report.breakdown?.investments.length > 0 ?
+                <ButtonBase onClick={() => setShowBreakdown(true)} aria-haspopup="dialog"
+                  aria-label={`View gain or loss breakdown, ${gainAmount(report.gain)}`}
+                  sx={{ color: gainColor(report.gain), borderRadius: 1, textDecoration: 'underline', textUnderlineOffset: '3px',
+                    '&.Mui-focusVisible': { outline: '2px solid', outlineOffset: '3px' } }}>
+                  <Typography variant="h6" component="span">{gainAmount(report.gain)}</Typography>
+                  <ChevronRightRounded fontSize="small" />
+                </ButtonBase> : <Typography variant="h6">{gainAmount(report.gain)}</Typography>}
+            </Box>
+            {[
+              ['Opening value', inr(report.opening.value)], ['Closing value', inr(report.closing.value)]].map(([title, value]) =>
+              <Box key={title}><Typography className="metric-label">{title}</Typography>
+                <Typography variant="h6">{value}</Typography></Box>)}
+          </Box>
+          {[['Opening prices', report.opening], ['Closing prices', report.closing]].map(([name, value]) =>
+            value.latestPriceDate && <Typography key={name} variant="caption" color="text.secondary">
+              {name} as of {dateLabel(value.earliestPriceDate)}
+              {value.earliestPriceDate !== value.latestPriceDate && ' to ' + dateLabel(value.latestPriceDate)}
+            </Typography>)}
+          {missing.length > 0 && <Alert severity="info">
+            Missing prices or NAVs near the valuation date for {missing.map((price) => `${price.code} (${dateLabel(price.asOf)})`).join(', ')}.
+          </Alert>}
+          {showBreakdown && report.breakdown?.investments.length > 0 &&
+            <GainBreakdownDialog report={report} onClose={() => setShowBreakdown(false)} />}
+        </>}
+      </RemoteState>
+    </Stack>
+  </Panel>;
+}
+
 export function Portfolio() {
+  const { api } = useSession();
   const [page, setPage] = useState(0);
   const [dialog, setDialog] = useState(null);
+  const [refreshingPrices, setRefreshingPrices] = useState(false);
+  const [priceNotice, setPriceNotice] = useState(null);
+  const [returnsRevision, setReturnsRevision] = useState(0);
   const holdings = useRemote(endpoint('/portfolio/holdings', { page }));
   const summary = useRemote('/portfolio/summary');
   const allocation = useRemote('/portfolio/allocation');
@@ -145,17 +286,36 @@ export function Portfolio() {
     summary.refresh();
     allocation.refresh();
     targets.refresh();
+    setReturnsRevision((revision) => revision + 1);
+  }
+  async function refreshPrices() {
+    setRefreshingPrices(true);
+    setPriceNotice(null);
+    try {
+      const { holdings: stockCount, pricesReceived } = await api('/portfolio/prices/refresh', { method: 'POST' });
+      refresh();
+      setPriceNotice(stockCount ? {
+        severity: pricesReceived === stockCount ? 'success' : 'info',
+        text: `Received closing prices for ${pricesReceived} of ${stockCount} stock holdings.`,
+      } : { severity: 'info', text: 'There are no open stock holdings to refresh.' });
+    } catch (failure) {
+      setPriceNotice({ severity: 'error', text: failure.message });
+    } finally {
+      setRefreshingPrices(false);
+    }
   }
   return <>
     <PageHeader title="Portfolio" description="Review your stocks, mutual funds and investment returns.">
       <Box className="actions">
         <Button component={Link} to="/portfolio/tax" variant="outlined">Tax report</Button>
         <Button variant="outlined" onClick={() => setDialog('instrument')}>Add instrument</Button>
+        <Button variant="outlined" onClick={refreshPrices} disabled={refreshingPrices}>{refreshingPrices ? 'Refreshing prices…' : 'Refresh prices'}</Button>
         <Button variant="outlined" onClick={() => setDialog('price')}>Enter price</Button>
         <Button variant="contained" startIcon={<AddOutlined />} onClick={() => setDialog('investment')}>Record investment</Button>
       </Box>
     </PageHeader>
     {error && <Alert severity="error" sx={{ mb: 2 }}>{error}</Alert>}
+    {priceNotice && <Alert severity={priceNotice.severity} sx={{ mb: 2 }}>{priceNotice.text}</Alert>}
     <Box className="card-grid">
       {[['Total invested', inr(summary.data?.invested)], ['Current value', inr(summary.data?.currentValue)],
         ['Absolute return', inr(summary.data?.absoluteReturn)], ['XIRR', percent(summary.data?.xirrPercent)]].map(([title, value]) =>
@@ -165,6 +325,7 @@ export function Portfolio() {
     {summary.data?.missingPrices > 0 && <Alert severity="info" sx={{ mb: 2 }}>
       {summary.data.missingPrices} holdings need a price before total returns can be calculated.
     </Alert>}
+    <Box sx={{ mb: 2 }}><FinancialYearReturns revision={returnsRevision} /></Box>
     <Panel title="Holdings">
       <RemoteState {...holdings} hasData={Boolean(holdings.data)}>
         <DataTable columns={['Instrument', 'Units', 'Average cost', 'Latest price', 'Current value', 'Return', 'XIRR']}

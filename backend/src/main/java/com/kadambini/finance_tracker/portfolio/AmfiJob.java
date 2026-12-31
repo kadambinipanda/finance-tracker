@@ -12,10 +12,10 @@ class AmfiJob {
     private static final Logger LOG = LoggerFactory.getLogger(AmfiJob.class);
 
     private final InstrumentService instruments;
-    private final AmfiPrices prices;
+    private final PriceHistory prices;
     private final AmfiDirectory directory;
 
-    AmfiJob(InstrumentService instruments, AmfiPrices prices, AmfiDirectory directory) {
+    AmfiJob(InstrumentService instruments, PriceHistory prices, AmfiDirectory directory) {
         this.instruments = instruments;
         this.prices = prices;
         this.directory = directory;

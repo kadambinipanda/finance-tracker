@@ -9,6 +9,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
 
+import java.time.LocalDate;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.List;
@@ -30,6 +31,7 @@ public class InstrumentService {
         public Key key() { return new Key(type, code, exchange); }
     }
     public record Key(Type type, String code, Exchange exchange) {}
+    record HeldStock(long id, String code, Exchange exchange, String isin) {}
 
     private final JdbcClient db;
     private final JdbcTemplate batches;
@@ -94,6 +96,35 @@ public class InstrumentService {
         }
         return db.sql("SELECT * FROM instruments WHERE code IN (:codes)").param("codes", codes)
                 .query(Instrument.class).list().stream().collect(Collectors.groupingBy(Instrument::code));
+    }
+
+    public Map<String, List<Long>> importedStockPositions(long user, Collection<String> isins) {
+        if (isins.isEmpty()) return Map.of();
+        return db.sql("""
+                SELECT DISTINCT stock_isin, instrument_id FROM investment_transactions
+                WHERE user_id = :user AND stock_isin IN (:isins)
+                """).param("user", user).param("isins", isins)
+                .query((row, index) -> Map.entry(row.getString("stock_isin"), row.getLong("instrument_id")))
+                .list().stream().collect(Collectors.groupingBy(Map.Entry::getKey,
+                        Collectors.mapping(Map.Entry::getValue, Collectors.toList())));
+    }
+
+    List<HeldStock> heldStocks(Long user, LocalDate asOf) {
+        return db.sql("""
+                WITH positions AS (
+                    SELECT t.user_id, t.instrument_id,
+                           CASE WHEN count(DISTINCT t.stock_isin) = 1 THEN min(t.stock_isin) END AS isin
+                    FROM investment_transactions t JOIN instruments i ON i.id = t.instrument_id
+                    WHERE i.type = 'STOCK' AND t.type IN ('BUY', 'SIP', 'SELL') AND t.txn_date <= :asOf
+                        AND (CAST(:user AS BIGINT) IS NULL OR t.user_id = :user)
+                    GROUP BY t.user_id, t.instrument_id
+                    HAVING sum(CASE t.type WHEN 'SELL' THEN -t.units ELSE t.units END) > 0
+                )
+                SELECT i.id, i.code, i.exchange,
+                       CASE WHEN count(DISTINCT p.isin) = 1 THEN min(p.isin) END AS isin
+                FROM positions p JOIN instruments i ON i.id = p.instrument_id
+                GROUP BY i.id, i.code, i.exchange ORDER BY i.id
+                """).param("user", user).param("asOf", asOf).query(HeldStock.class).list();
     }
 
     public Map<Key, Instrument> ensureImported(Collection<Input> inputs) {

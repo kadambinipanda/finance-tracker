@@ -26,6 +26,17 @@ class PortfolioMathTest {
     }
 
     @Test
+    void splitsFiscalGainUsingOpeningValueAndOldestSharesFirst() {
+        var trades = List.of(trade(PortfolioMath.Side.BUY, "4", "30"),
+                trade(PortfolioMath.Side.SELL, "4", "40"), trade(PortfolioMath.Side.DIVIDEND, "1", "5"));
+        var gain = PortfolioMath.periodGain(new BigDecimal("3"), new BigDecimal("60.0000"), trades, new BigDecimal("105.0000"));
+        assertEquals(new PortfolioMath.PeriodGain(new BigDecimal("70.0000"), new BigDecimal("15.0000"),
+                new BigDecimal("5.0000"), new BigDecimal("90.0000")), gain);
+        assertEquals(new PortfolioMath.PeriodGain(null, new BigDecimal("15.0000"), new BigDecimal("5.0000"), null),
+                PortfolioMath.periodGain(new BigDecimal("3"), null, trades, new BigDecimal("105.0000")));
+    }
+
+    @Test
     void rebalancesAtTargetAmountsAndDirectsNewCashWithoutSales() {
         var targets = List.of(new RebalancePlan.Target("EQUITY", new BigDecimal("60"), new BigDecimal("5")),
                 new RebalancePlan.Target("DEBT", new BigDecimal("40"), new BigDecimal("5")));

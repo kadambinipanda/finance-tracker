@@ -17,13 +17,18 @@ class PortfolioController {
     private final PortfolioService portfolio;
     private final InstrumentService instruments;
     private final ManualStockPrices prices;
+    private final StockPriceRefresh stockPriceRefresh;
+    private final FiscalPortfolioReturns fiscalReturns;
     private final PortfolioTaxService tax;
 
-    PortfolioController(PortfolioService portfolio, InstrumentService instruments, ManualStockPrices prices, PortfolioTaxService tax) {
+    PortfolioController(PortfolioService portfolio, InstrumentService instruments, ManualStockPrices prices,
+                        StockPriceRefresh stockPriceRefresh, PortfolioTaxService tax, FiscalPortfolioReturns fiscalReturns) {
         this.portfolio = portfolio;
         this.instruments = instruments;
         this.prices = prices;
+        this.stockPriceRefresh = stockPriceRefresh;
         this.tax = tax;
+        this.fiscalReturns = fiscalReturns;
     }
 
     record TargetInput(@NotNull List<@NotNull @Valid Target> targets) {}
@@ -56,6 +61,16 @@ class PortfolioController {
     @GetMapping("/portfolio/summary")
     PortfolioService.Summary summary(Principal principal) {
         return portfolio.summary(Api.user(principal), true);
+    }
+
+    @GetMapping("/portfolio/returns")
+    FiscalPortfolioReturns.Report fiscalReturns(Principal principal, @RequestParam int year) {
+        return fiscalReturns.report(Api.user(principal), year);
+    }
+
+    @PostMapping("/portfolio/returns/prices")
+    FiscalPortfolioReturns.Refresh refreshFiscalPrices(Principal principal, @RequestParam int year) {
+        return fiscalReturns.refresh(Api.user(principal), year);
     }
 
     @GetMapping("/portfolio/tax")
@@ -92,5 +107,10 @@ class PortfolioController {
     @ResponseStatus(HttpStatus.CREATED)
     PriceProvider.Quote price(Principal principal, @Valid @RequestBody ManualStockPrices.Input input) {
         return prices.put(Api.user(principal), input);
+    }
+
+    @PostMapping("/portfolio/prices/refresh")
+    StockPriceRefresh.Result refreshStockPrices(Principal principal) {
+        return stockPriceRefresh.refresh(Api.user(principal));
     }
 }
