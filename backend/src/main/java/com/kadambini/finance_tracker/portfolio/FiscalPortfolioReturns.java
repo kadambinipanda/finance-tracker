@@ -42,13 +42,16 @@ class FiscalPortfolioReturns {
     private final InstrumentService instruments;
     private final PriceHistory history;
     private final DalalOsQuotes feed;
+    private final StockCorporateActions corporateActions;
     private final ReentrantLock refreshLock = new ReentrantLock();
 
-    FiscalPortfolioReturns(PortfolioService portfolio, InstrumentService instruments, PriceHistory history, DalalOsQuotes feed) {
+    FiscalPortfolioReturns(PortfolioService portfolio, InstrumentService instruments, PriceHistory history, DalalOsQuotes feed,
+                           StockCorporateActions corporateActions) {
         this.portfolio = portfolio;
         this.instruments = instruments;
         this.history = history;
         this.feed = feed;
+        this.corporateActions = corporateActions;
     }
 
     Report report(long user, int year) {
@@ -58,14 +61,15 @@ class FiscalPortfolioReturns {
         var start = LocalDate.of(year, 4, 1);
         var end = year == currentYear ? today : LocalDate.of(year + 1, 3, 31);
 
-        var trades = portfolio.investmentsThrough(user, end);
+        var actions = corporateActions.forUser(user);
+        var trades = portfolio.investmentsThrough(user, end, actions);
         var catalogue = instruments.byIds(trades.keySet());
         var openingUnits = new HashMap<Long, BigDecimal>();
         var closingUnits = new HashMap<Long, BigDecimal>();
         var periodTrades = new HashMap<Long, List<PortfolioMath.Trade>>();
         var flows = new ArrayList<Xirr.CashFlow>();
         trades.forEach((id, rows) -> {
-            var all = rows.stream().map(PortfolioService.Investment::trade).toList();
+            var all = PortfolioService.positionTrades(rows);
             var opening = PortfolioMath.position(all.stream().filter(trade -> trade.date().isBefore(start)).toList());
             var closing = PortfolioMath.position(all);
             if (opening.units().signum() > 0) openingUnits.put(id, opening.units());
@@ -75,8 +79,8 @@ class FiscalPortfolioReturns {
             closing.flows().stream().filter(flow -> !flow.date().isBefore(start)).forEach(flows::add);
         });
         var missing = new ArrayList<MissingPrice>();
-        var opening = valuation(user, start.minusDays(1), catalogue, openingUnits, missing);
-        var closing = valuation(user, end, catalogue, closingUnits, missing);
+        var opening = valuation(user, start.minusDays(1), catalogue, openingUnits, missing, actions);
+        var closing = valuation(user, end, catalogue, closingUnits, missing, actions);
         var investments = periodTrades.entrySet().stream().map(entry -> {
             var id = entry.getKey();
             var instrument = catalogue.get(id);
@@ -111,10 +115,11 @@ class FiscalPortfolioReturns {
     }
 
     private MarkedPositions valuation(long user, LocalDate asOf, Map<Long, Instrument> catalogue,
-                                      Map<Long, BigDecimal> units, List<MissingPrice> missing) {
+                                      Map<Long, BigDecimal> units, List<MissingPrice> missing,
+                                      StockCorporateActions.Actions actions) {
         var positions = units.keySet().stream().map(catalogue::get).sorted(Comparator.comparing(Instrument::code)
                 .thenComparingLong(Instrument::id)).toList();
-        var quotes = portfolio.quotes(user, positions, asOf);
+        var quotes = portfolio.quotes(user, positions, asOf, actions);
         var values = new HashMap<Long, BigDecimal>();
         var dateFrom = asOf.minusDays(QUOTE_LOOKBACK_DAYS);
         var usedDates = new ArrayList<LocalDate>();
@@ -139,12 +144,16 @@ class FiscalPortfolioReturns {
         var fetched = new ArrayList<Quote>();
         boolean tryAgain = false;
         try {
+            var actions = corporateActions.forUser(user);
             var pending = report(user, year).missingPrices().stream().filter(gap -> gap.type() == Type.STOCK)
                     .collect(Collectors.groupingBy(MissingPrice::asOf));
             var deadline = Instant.now().plusSeconds(35);
             fetch:
             for (var asOf : pending.keySet().stream().sorted().toList()) {
-                var ids = pending.get(asOf).stream().map(MissingPrice::instrumentId).collect(Collectors.toSet());
+                var ids = pending.get(asOf).stream().map(gap -> {
+                    var action = actions.byCurrent().get(gap.instrumentId());
+                    return action != null && action.beforeSplit(asOf) ? action.legacyInstrumentId() : gap.instrumentId();
+                }).collect(Collectors.toSet());
                 List<HeldStock> stocks = instruments.heldStocks(user, asOf);
                 for (var stock : stocks) {
                     if (!ids.contains(stock.id())) continue;

@@ -10,6 +10,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
+import java.math.MathContext;
 import java.math.RoundingMode;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
@@ -20,6 +21,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -34,11 +36,7 @@ public class PortfolioService {
     }
 
     public record Investment(long id, long instrumentId, PortfolioMath.Side type, BigDecimal units,
-                             BigDecimal price, BigDecimal fees, LocalDate date) {
-        PortfolioMath.Trade trade() {
-            return new PortfolioMath.Trade(type, units, price, fees, date);
-        }
-    }
+                             BigDecimal price, BigDecimal fees, LocalDate date) {}
 
     public record Holding(InstrumentService.Instrument instrument, BigDecimal units, BigDecimal averageCost,
                           BigDecimal costBasis, BigDecimal invested, BigDecimal currentPrice, LocalDate priceDate,
@@ -49,7 +47,16 @@ public class PortfolioService {
                           BigDecimal absoluteReturnPercent, BigDecimal xirrPercent, int missingPrices) {}
 
     record TaxTrade(long id, long instrumentId, String broker, PortfolioMath.Side type, BigDecimal units,
-                    BigDecimal price, BigDecimal fees, LocalDate date) {}
+                    BigDecimal price, BigDecimal fees, LocalDate date, Long intradaySaleId) {
+        TaxTrade(long id, long instrumentId, String broker, PortfolioMath.Side type, BigDecimal units,
+                 BigDecimal price, BigDecimal fees, LocalDate date) {
+            this(id, instrumentId, broker, type, units, price, fees, date, null);
+        }
+
+        PortfolioMath.Trade trade() {
+            return new PortfolioMath.Trade(type, units, price, fees, date);
+        }
+    }
 
     public record Target(@NotNull InstrumentService.AssetClass assetClass, @NotNull BigDecimal targetPercent,
                          @NotNull BigDecimal driftThreshold) {}
@@ -57,16 +64,23 @@ public class PortfolioService {
     private record Report(List<Holding> holdings, Summary summary) {}
 
     private static final String COLUMNS = "id, instrument_id, type, units, price, fees, txn_date AS date";
+    private static final String INTRADAY_JOINS = """
+            LEFT JOIN stock_intraday_matches buy_match ON buy_match.user_id = t.user_id AND buy_match.purchase_id = t.id
+            LEFT JOIN stock_intraday_matches sell_match ON sell_match.user_id = t.user_id AND sell_match.sale_id = t.id
+            """;
     private final JdbcClient db;
     private final UserWriteLock lock;
     private final InstrumentService instruments;
     private final List<PriceProvider> prices;
+    private final StockCorporateActions corporateActions;
 
-    PortfolioService(JdbcClient db, UserWriteLock lock, InstrumentService instruments, List<PriceProvider> prices) {
+    PortfolioService(JdbcClient db, UserWriteLock lock, InstrumentService instruments, List<PriceProvider> prices,
+                     StockCorporateActions corporateActions) {
         this.db = db;
         this.lock = lock;
         this.instruments = instruments;
         this.prices = prices;
+        this.corporateActions = corporateActions;
     }
 
     @Transactional
@@ -78,6 +92,9 @@ public class PortfolioService {
     }
 
     public Input normalize(Input input) {
+        if (input.type() == PortfolioMath.Side.INTRADAY) {
+            throw Api.invalid("Record the original buy and sell trades.");
+        }
         if (input.date().isAfter(LocalDate.now(ZoneOffset.UTC)) || input.date().getYear() < 1900
                 || input.units().signum() <= 0 || input.units().scale() > 6
                 || input.units().compareTo(new BigDecimal("10000000000000")) >= 0) {
@@ -121,21 +138,18 @@ public class PortfolioService {
         if (inputs.isEmpty()) {
             return;
         }
-        var proposed = inputs.stream().map(this::normalize).collect(Collectors.groupingBy(Input::instrumentId));
-        var current = db.sql("SELECT " + COLUMNS + """
-                 FROM investment_transactions WHERE user_id = :user AND instrument_id IN (:ids)
-                 ORDER BY txn_date, id
-                """).param("user", user).param("ids", proposed.keySet()).query(Investment.class).list().stream()
-                .collect(Collectors.groupingBy(Investment::instrumentId));
-        for (var entry : proposed.entrySet()) {
-            var all = new ArrayList<PortfolioMath.Trade>();
-            current.getOrDefault(entry.getKey(), List.of()).stream().map(Investment::trade).forEach(all::add);
-            entry.getValue().stream()
-                    .map(input -> new PortfolioMath.Trade(input.type(), input.units(), input.price(),
-                            input.fees(), input.date())).forEach(all::add);
-            all.sort(Comparator.comparing(PortfolioMath.Trade::date));
+        var actions = corporateActions.forUser(user);
+        var ids = actions.relatedIds(inputs.stream().map(Input::instrumentId).toList());
+        var cutoff = LocalDate.now(ZoneOffset.UTC);
+        var trades = new ArrayList<>(readTrades(user, cutoff, ids));
+        inputs.stream().map(this::normalize).map(input -> new TaxTrade(Long.MAX_VALUE, input.instrumentId(),
+                "MANUAL", input.type(), input.units(), input.price(), input.fees(), input.date())).forEach(trades::add);
+        var grouped = actions.normalize(trades, cutoff).stream()
+                .sorted(Comparator.comparing(TaxTrade::date).thenComparingLong(TaxTrade::id))
+                .collect(Collectors.groupingBy(TaxTrade::instrumentId));
+        for (var rows : grouped.values()) {
             try {
-                PortfolioMath.position(all);
+                PortfolioMath.position(positionTrades(rows));
             } catch (IllegalArgumentException exception) {
                 throw Api.conflict(exception.getMessage());
             }
@@ -168,19 +182,26 @@ public class PortfolioService {
     }
 
     List<TaxTrade> taxTrades(long user, LocalDate start, LocalDate end) {
-        return db.sql("""
+        var actions = corporateActions.forUser(user);
+        var rows = db.sql("""
                 WITH sold AS (
-                    SELECT DISTINCT instrument_id FROM investment_transactions
-                    WHERE user_id = :user AND type = 'SELL' AND txn_date >= :start AND txn_date < :end
+                    SELECT DISTINCT COALESCE(a.current_instrument_id, t.instrument_id) AS instrument_id
+                    FROM investment_transactions t LEFT JOIN stock_corporate_actions a
+                      ON a.user_id = t.user_id AND a.legacy_instrument_id = t.instrument_id
+                    WHERE t.user_id = :user AND t.type = 'SELL' AND t.txn_date >= :start AND t.txn_date < :end
                 )
                 SELECT t.id, t.instrument_id, COALESCE(b.source, 'MANUAL') AS broker, t.type, t.units, t.price,
-                    t.fees, t.txn_date AS date
-                FROM investment_transactions t LEFT JOIN sold s ON s.instrument_id = t.instrument_id
+                    t.fees, t.txn_date AS date, COALESCE(buy_match.sale_id, sell_match.sale_id) AS intraday_sale_id
+                FROM investment_transactions t LEFT JOIN stock_corporate_actions a
+                  ON a.user_id = t.user_id AND a.legacy_instrument_id = t.instrument_id
+                LEFT JOIN sold s ON s.instrument_id = COALESCE(a.current_instrument_id, t.instrument_id)
                 LEFT JOIN import_batches b ON b.id = t.import_batch_id AND b.user_id = t.user_id
+                """ + INTRADAY_JOINS + """
                 WHERE t.user_id = :user AND t.txn_date < :end AND
                     ((t.type <> 'DIVIDEND' AND s.instrument_id IS NOT NULL) OR (t.type = 'DIVIDEND' AND t.txn_date >= :start))
                 ORDER BY t.txn_date, t.id
                 """).param("user", user).param("start", start).param("end", end).query(TaxTrade.class).list();
+        return actions.normalize(rows, end.minusDays(1));
     }
 
     public Set<Long> ownedInstruments(long user, Collection<Long> ids) {
@@ -196,6 +217,22 @@ public class PortfolioService {
         if (ids.isEmpty()) {
             return Map.of();
         }
+        var actions = corporateActions.forUser(user);
+        if (ids.stream().anyMatch(id -> actions.byLegacy().containsKey(id) || actions.byCurrent().containsKey(id))) {
+            var today = LocalDate.now(ZoneOffset.UTC);
+            var holdings = actions.normalize(readTrades(user, today, actions.relatedIds(ids)), today).stream()
+                    .collect(Collectors.groupingBy(TaxTrade::instrumentId));
+            var quotes = quotes(user, instruments.byIds(holdings.keySet()).values(), today, actions);
+            var values = new LinkedHashMap<Long, BigDecimal>();
+            for (long requested : ids) {
+                var canonical = actions.canonicalId(requested);
+                if ((canonical != requested && ids.contains(canonical)) || !quotes.containsKey(canonical)
+                        || !holdings.containsKey(canonical)) continue;
+                var units = PortfolioMath.position(positionTrades(holdings.get(canonical))).units();
+                if (units.signum() > 0) values.put(requested, Money.round(units.multiply(quotes.get(canonical).price())));
+            }
+            return values;
+        }
         var holdings = db.sql("""
                 SELECT instrument_id, SUM(CASE WHEN type IN ('BUY','SIP') THEN units
                   WHEN type = 'SELL' THEN -units ELSE 0 END) AS units
@@ -205,25 +242,57 @@ public class PortfolioService {
                 """).param("user", user).param("ids", ids).query(
                 (row, index) -> Map.entry(row.getLong("instrument_id"), row.getBigDecimal("units")))
                 .list().stream().collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
-        var quotes = quotes(user, instruments.byIds(holdings.keySet()).values(), LocalDate.now(ZoneOffset.UTC));
+        var quotes = quotes(user, instruments.byIds(holdings.keySet()).values(), LocalDate.now(ZoneOffset.UTC), actions);
         return holdings.entrySet().stream().filter(entry -> quotes.containsKey(entry.getKey()))
                 .collect(Collectors.toMap(Map.Entry::getKey,
                         entry -> Money.round(entry.getValue().multiply(quotes.get(entry.getKey()).price()))));
     }
 
-    Map<Long, List<Investment>> investmentsThrough(long user, LocalDate cutoff) {
-        return db.sql("SELECT " + COLUMNS + """
-                 FROM investment_transactions WHERE user_id = :user AND txn_date <= :cutoff
-                 ORDER BY instrument_id, txn_date, id
-                """).param("user", user).param("cutoff", cutoff).query(Investment.class).list().stream()
-                .collect(Collectors.groupingBy(Investment::instrumentId, LinkedHashMap::new, Collectors.toList()));
+    private List<TaxTrade> readTrades(long user, LocalDate cutoff, Collection<Long> ids) {
+        var sql = """
+                SELECT t.id, t.instrument_id, COALESCE(b.source, 'MANUAL') AS broker, t.type, t.units,
+                       t.price, t.fees, t.txn_date AS date, COALESCE(buy_match.sale_id, sell_match.sale_id) AS intraday_sale_id
+                FROM investment_transactions t
+                LEFT JOIN import_batches b ON b.id = t.import_batch_id AND b.user_id = t.user_id
+                """ + INTRADAY_JOINS + """
+                WHERE t.user_id = :user AND t.txn_date <= :cutoff
+                """ + (ids == null ? "" : " AND t.instrument_id IN (:ids)") + " ORDER BY t.txn_date, t.id";
+        var query = db.sql(sql).param("user", user).param("cutoff", cutoff);
+        if (ids != null) query.param("ids", ids);
+        return query.query(TaxTrade.class).list();
+    }
+
+    Map<Long, List<TaxTrade>> investmentsThrough(long user, LocalDate cutoff, StockCorporateActions.Actions actions) {
+        return actions.normalize(readTrades(user, cutoff, null), cutoff).stream()
+                .collect(Collectors.groupingBy(TaxTrade::instrumentId, TreeMap::new, Collectors.toList()));
+    }
+
+    static Map<Long, TaxTrade> intradayPurchases(List<TaxTrade> trades) {
+        return trades.stream().filter(trade -> trade.intradaySaleId() != null && trade.type() == PortfolioMath.Side.BUY)
+                .collect(Collectors.toMap(TaxTrade::intradaySaleId, Function.identity()));
+    }
+
+    static List<PortfolioMath.Trade> positionTrades(List<TaxTrade> trades) {
+        var intradayBuys = intradayPurchases(trades);
+        var positions = new ArrayList<PortfolioMath.Trade>();
+        for (var trade : trades) {
+            if (!intradayBuys.containsKey(trade.intradaySaleId())) {
+                positions.add(trade.trade());
+            } else if (trade.type() == PortfolioMath.Side.SELL) {
+                var buy = intradayBuys.get(trade.id());
+                var expenses = buy.units().multiply(buy.price()).add(buy.fees()).add(trade.fees());
+                positions.add(new PortfolioMath.Trade(PortfolioMath.Side.INTRADAY, trade.units(), trade.price(), expenses, trade.date()));
+            }
+        }
+        return positions;
     }
 
     private Report report(long user, boolean calculateReturns) {
         var today = LocalDate.now(ZoneOffset.UTC);
-        var trades = investmentsThrough(user, today);
+        var actions = corporateActions.forUser(user);
+        var trades = investmentsThrough(user, today, actions);
         var catalogue = instruments.byIds(trades.keySet());
-        var quotes = quotes(user, catalogue.values(), today);
+        var quotes = quotes(user, catalogue.values(), today, actions);
         var holdings = new ArrayList<Holding>();
         var flows = new ArrayList<Xirr.CashFlow>();
         BigDecimal invested = Money.ZERO;
@@ -232,7 +301,8 @@ public class PortfolioService {
         int missingPrices = 0;
         for (var entry : trades.entrySet()) {
             var instrument = catalogue.get(entry.getKey());
-            var position = PortfolioMath.position(entry.getValue().stream().map(Investment::trade).toList());
+            var position = PortfolioMath.position(positionTrades(entry.getValue()),
+                    actions.byCurrent().containsKey(instrument.id()));
             var quote = quotes.get(instrument.id());
             var value = position.units().signum() == 0 ? Money.ZERO
                     : quote == null ? null : Money.round(position.units().multiply(quote.price()));
@@ -262,13 +332,34 @@ public class PortfolioService {
     }
 
     Map<Long, PriceProvider.Quote> quotes(long user, Collection<InstrumentService.Instrument> catalogue,
-                                                   LocalDate today) {
-        return prices.stream().flatMap(provider -> {
-            var ids = catalogue.stream().filter(item -> item.type() == provider.type())
-                    .map(InstrumentService.Instrument::id).toList();
+                                         LocalDate today, StockCorporateActions.Actions actions) {
+        var historical = new LinkedHashMap<Long, StockCorporateActions.Action>();
+        var result = prices.stream().flatMap(provider -> {
+            var ids = catalogue.stream().filter(item -> item.type() == provider.type()).map(item -> {
+                var action = actions.byCurrent().get(item.id());
+                if (action == null || !action.beforeSplit(today)) return item.id();
+                historical.put(action.legacyInstrumentId(), action);
+                return action.legacyInstrumentId();
+            }).toList();
             return ids.isEmpty() ? java.util.stream.Stream.<PriceProvider.Quote>empty()
                     : provider.latest(user, ids, today).stream();
         }).collect(Collectors.toMap(PriceProvider.Quote::instrumentId, Function.identity()));
+        historical.forEach((legacyId, action) -> {
+            var quote = result.remove(legacyId);
+            if (quote != null) {
+                result.put(action.currentInstrumentId(), new PriceProvider.Quote(action.currentInstrumentId(),
+                        quote.date(), quote.price().divide(action.splitRatio(), MathContext.DECIMAL128)));
+            }
+        });
+        catalogue.forEach(instrument -> {
+            var action = actions.byCurrent().get(instrument.id());
+            var quote = result.get(instrument.id());
+            if (action != null && quote != null && action.splitRatio().compareTo(BigDecimal.ONE) != 0
+                    && !action.beforeSplit(today) && action.beforeSplit(quote.date())) {
+                result.remove(instrument.id());
+            }
+        });
+        return result;
     }
 
     BigDecimal xirr(List<Xirr.CashFlow> flows) {

@@ -11,7 +11,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 public final class PortfolioMath {
-    public enum Side { BUY, SELL, SIP, DIVIDEND }
+    public enum Side { BUY, SELL, SIP, DIVIDEND, INTRADAY }
 
     private static final MathContext MC = MathContext.DECIMAL128;
 
@@ -26,11 +26,16 @@ public final class PortfolioMath {
     private record Lot(BigDecimal units, BigDecimal cost) {}
 
     public static Position position(List<Trade> trades) {
+        return position(trades, false);
+    }
+
+    static Position position(List<Trade> trades, boolean fifo) {
         BigDecimal units = BigDecimal.ZERO.setScale(6);
         BigDecimal basis = Money.ZERO;
         BigDecimal bought = Money.ZERO;
         BigDecimal received = Money.ZERO;
         var flows = new ArrayList<Xirr.CashFlow>();
+        var lots = new ArrayDeque<Lot>();
         for (Trade trade : trades) {
             var gross = trade.units().multiply(trade.price());
             BigDecimal cashflow;
@@ -39,6 +44,7 @@ public final class PortfolioMath {
                     var cost = Money.round(gross.add(trade.fees()));
                     units = units.add(trade.units());
                     basis = basis.add(cost);
+                    if (fifo) lots.addLast(new Lot(trade.units(), cost));
                     bought = bought.add(cost);
                     cashflow = cost.negate();
                 }
@@ -47,12 +53,13 @@ public final class PortfolioMath {
                         throw new IllegalArgumentException("A sale exceeds the units held on " + trade.date() + ".");
                     }
                     var remaining = units.subtract(trade.units());
-                    basis = basis.multiply(remaining, MC).divide(units, MC);
+                    basis = fifo ? basis.subtract(removeLots(lots, trade.units()))
+                            : basis.multiply(remaining, MC).divide(units, MC);
                     units = remaining;
                     cashflow = Money.round(gross.subtract(trade.fees()));
                     received = received.add(cashflow);
                 }
-                case DIVIDEND -> {
+                case DIVIDEND, INTRADAY -> {
                     cashflow = Money.round(gross.subtract(trade.fees()));
                     received = received.add(cashflow);
                 }
@@ -80,6 +87,9 @@ public final class PortfolioMath {
                     realized = realized == null || cost == null ? null : realized.add(Money.round(gross.subtract(trade.fees())).subtract(cost));
                 }
                 case DIVIDEND -> dividends = dividends.add(Money.round(gross.subtract(trade.fees())));
+                case INTRADAY -> {
+                    if (realized != null) realized = realized.add(Money.round(gross.subtract(trade.fees())));
+                }
             }
         }
         var knownCost = lots.stream().allMatch(lot -> lot.cost() != null);

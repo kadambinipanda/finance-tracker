@@ -14,6 +14,7 @@ const Budgets = lazy(() => import('./pages/Budgets').then((module) => ({ default
 const Goals = lazy(() => import('./pages/Goals').then((module) => ({ default: module.Goals })));
 const Portfolio = lazy(() => import('./pages/Portfolio').then((module) => ({ default: module.Portfolio })));
 const PortfolioTax = lazy(() => import('./pages/PortfolioTax').then((module) => ({ default: module.PortfolioTax })));
+const PortfolioReconciliation = lazy(() => import('./pages/PortfolioReconciliation').then((module) => ({ default: module.PortfolioReconciliation })));
 const Imports = lazy(() => import('./pages/Imports').then((module) => ({ default: module.Imports })));
 const BankStatements = lazy(() => import('./pages/BankStatements').then((module) => ({ default: module.BankStatements })));
 const StatementRules = lazy(() => import('./pages/StatementRules').then((module) => ({ default: module.StatementRules })));
@@ -145,6 +146,7 @@ export function App() {
       <Route path="goals" element={<Goals />} />
       <Route path="portfolio" element={<Portfolio />} />
       <Route path="portfolio/tax" element={<PortfolioTax />} />
+      <Route path="imports/portfolio" element={<PortfolioReconciliation />} />
       <Route path="imports" element={<Imports />} />
       <Route path="imports/statement" element={<BankStatements />} />
       <Route path="imports/rules" element={<StatementRules />} />

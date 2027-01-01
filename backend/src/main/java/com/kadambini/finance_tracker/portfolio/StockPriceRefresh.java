@@ -43,11 +43,12 @@ class StockPriceRefresh {
     }
 
     Result refresh(Long user) {
-        if (!feed.configured()) throw Api.invalid("Set DALALOS_API_KEY on the server to enable quote refresh.");
         if (!refreshLock.tryLock()) throw Api.conflict("A stock price refresh is already running. Try again shortly.");
         try {
             var asOf = LocalDate.now(ZoneId.of(MARKET_ZONE));
             var holdings = instruments.heldStocks(user, asOf);
+            if (holdings.isEmpty()) return new Result(0, 0);
+            if (!feed.configured()) throw Api.invalid("Set DALALOS_API_KEY on the server to enable stock price refresh.");
             var quotes = feed.fetch(holdings, asOf);
             if (!quotes.isEmpty()) history.save(quotes);
             return new Result(holdings.size(), quotes.size());

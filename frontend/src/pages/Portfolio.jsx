@@ -292,12 +292,18 @@ export function Portfolio() {
     setRefreshingPrices(true);
     setPriceNotice(null);
     try {
-      const { holdings: stockCount, pricesReceived } = await api('/portfolio/prices/refresh', { method: 'POST' });
+      const { holdings: stockCount, pricesReceived, fundHoldings, navsReceived, stockWarning } =
+        await api('/portfolio/prices/refresh', { method: 'POST' });
       refresh();
-      setPriceNotice(stockCount ? {
-        severity: pricesReceived === stockCount ? 'success' : 'info',
-        text: `Received closing prices for ${pricesReceived} of ${stockCount} stock holdings.`,
-      } : { severity: 'info', text: 'There are no open stock holdings to refresh.' });
+      const messages = [];
+      if (stockCount) messages.push(`Closing prices for ${pricesReceived} of ${stockCount} stock and ETF holdings.`);
+      if (fundHoldings) messages.push(`NAVs for ${navsReceived} of ${fundHoldings} mutual fund holdings.`);
+      if (stockWarning) messages.push(stockWarning);
+      setPriceNotice({
+        severity: stockWarning || pricesReceived < stockCount || navsReceived < fundHoldings
+          ? 'warning' : messages.length ? 'success' : 'info',
+        text: messages.join(' ') || 'There are no open holdings to refresh.',
+      });
     } catch (failure) {
       setPriceNotice({ severity: 'error', text: failure.message });
     } finally {

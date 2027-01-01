@@ -75,7 +75,7 @@ final class BrokerInstruments {
                 instrument.type() == Type.STOCK && instrument.exchange().name().equals(ref.exchange()));
     }
 
-    static Reference reference(CSVRecord row, Map<String, String> mapping) {
+    static Reference reference(ImportService.Source source, CSVRecord row, Map<String, String> mapping) {
         var symbol = InstrumentService.code(CsvFiles.value(row, mapping, "code"));
         var schemeCode = CsvFiles.value(row, mapping, "schemeCode");
         if (schemeCode.isEmpty() && CsvFiles.headerKey(mapping.getOrDefault("code", "")).matches("(?:amfi )?scheme code|amfi code|amfi")) {
@@ -84,9 +84,13 @@ final class BrokerInstruments {
         }
         var isin = InstrumentService.code(CsvFiles.value(row, mapping, "isin"));
         if (isin.isEmpty() && symbol.matches("INF[A-Z0-9]{9}")) isin = symbol;
-        return new Reference(symbol, schemeCode, isin, CsvFiles.value(row, mapping, "name"),
-                InstrumentService.code(CsvFiles.value(row, mapping, "exchange")),
-                InstrumentService.code(CsvFiles.value(row, mapping, "segment")));
+        var exchange = InstrumentService.code(CsvFiles.value(row, mapping, "exchange"));
+        var segment = InstrumentService.code(CsvFiles.value(row, mapping, "segment"));
+        // Zerodha's Equity (external trades) export has no execution venue.
+        if (source == ImportService.Source.ZERODHA && segment.equals("EQ") && exchange.equals("UNKNOWN")) {
+            exchange = "";
+        }
+        return new Reference(symbol, schemeCode, isin, CsvFiles.value(row, mapping, "name"), exchange, segment);
     }
 
     Resolved resolve(Reference ref) {
@@ -114,7 +118,8 @@ final class BrokerInstruments {
         if (!ref.exchange().isEmpty() && !ref.stockVenue()) throw new IllegalArgumentException("Use NSE or BSE for the stock exchange.");
         var exchange = ref.stockVenue() ? Exchange.valueOf(ref.exchange()) : defaultExchange;
         if (exchange == null) {
-            var matches = existing.getOrDefault(ref.symbol(), List.of());
+            var matches = existing.getOrDefault(ref.symbol(), List.of()).stream()
+                    .filter(instrument -> instrument.type() == Type.STOCK).toList();
             if (matches.size() == 1) return found(matches.getFirst());
             throw new IllegalArgumentException("Map the stock exchange column or select a default stock exchange for this file.");
         }

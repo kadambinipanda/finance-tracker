@@ -124,6 +124,7 @@ export function Imports() {
   const errors = preview ? preview.batch.totalRows - ready - duplicates : 0;
   return <>
     <PageHeader title="Imports" description="Map columns and review trades or transactions before saving them.">
+      <Button component={Link} to="/imports/portfolio" variant="outlined">Reconcile holdings or tax</Button>
       <Button component={Link} to="/imports/statement" variant="outlined">Import PDF or Excel statement</Button>
     </PageHeader>
     {(error || accounts.error || categories.error) && <Alert severity="error" sx={{ mb: 2 }}>{error || accounts.error || categories.error}</Alert>}

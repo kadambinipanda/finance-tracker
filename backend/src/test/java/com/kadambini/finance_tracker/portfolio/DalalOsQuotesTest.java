@@ -10,11 +10,31 @@ import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 class DalalOsQuotesTest {
+    @Test
+    void usesLatestUnadjustedEtfCloseWithinTheRequestedWindow() {
+        var stock = new HeldStock(1, "EXAMPLE", Exchange.NSE, "INF000A01001");
+        var body = JsonMapper.builder().build().readTree("""
+                {"source":"nse","data":{"isin":"INF000A01001","adjusted":false,"results":[
+                  {"trade_date":"2027-01-01","series":"EQ","close":120},
+                  {"trade_date":"2026-12-31","series":"BE","close":118},
+                  {"trade_date":"2026-12-30","series":"EQ","close":110.25},
+                  {"trade_date":"2026-12-29","series":"EQ","close":109}
+                ]}}
+                """);
+        var from = LocalDate.of(2026, 12, 29);
+        var to = LocalDate.of(2026, 12, 31);
+        assertEquals(Optional.of(new Quote(1, from.plusDays(1), new BigDecimal("110.2500"))),
+                DalalOsQuotes.readSecurityHistory(body, stock, from, to));
+        assertEquals(Optional.empty(), DalalOsQuotes.readSecurityHistory(body,
+                new HeldStock(2, "SECOND", Exchange.NSE, "INF000A02001"), from, to));
+    }
+
     @Test
     void usesDatedInrClosesForMatchingSecurities() {
         var stocks = Map.of(

@@ -138,13 +138,20 @@ class ImportService {
                     input.expenseCategoryId()));
         }
 
+        // Zerodha's external equity export may omit the unused trailing expiry field from each data row.
+        var lastColumn = csv.headers().getLast();
+        boolean missingExpiryAllowed = input.source() == Source.ZERODHA && CsvFiles.headerKey(lastColumn).equals("expiry date")
+                && !input.mapping().containsValue(lastColumn);
+        java.util.function.Predicate<CSVRecord> matchesHeader = row -> row.isConsistent()
+                || (missingExpiryAllowed && row.size() == csv.headers().size() - 1);
         var catalogue = cash ? null : new BrokerInstruments(user, instruments, amfi, csv.records().stream()
-                .filter(CSVRecord::isConsistent).map(row -> BrokerInstruments.reference(row, input.mapping())).toList(), input.stockExchange());
+                .filter(matchesHeader).map(row -> BrokerInstruments.reference(input.source(), row, input.mapping()))
+                .toList(), input.stockExchange());
         var parsed = new ArrayList<Row>();
         for (CSVRecord row : csv.records()) {
             int recordNumber = Math.toIntExact(row.getRecordNumber() + 1);
             try {
-                if (!row.isConsistent()) {
+                if (!matchesHeader.test(row)) {
                     throw new IllegalArgumentException("The row does not match the CSV header.");
                 }
                 parsed.add(cash ? cash(input, row, recordNumber) : investment(input, row, recordNumber, catalogue));
@@ -504,7 +511,7 @@ class ImportService {
         var price = CsvFiles.number(CsvFiles.value(row, map, "price"));
         var fee = CsvFiles.value(row, map, "fees");
         var date = CsvFiles.date(CsvFiles.value(row, map, "date"));
-        var instrument = BrokerInstruments.reference(row, map);
+        var instrument = BrokerInstruments.reference(input.source(), row, map);
         var resolved = catalogue.resolve(instrument);
         var execution = instrument.stockVenue() && !instrument.mightBeFund()
                 ? InstrumentService.Exchange.valueOf(instrument.exchange()) : null;

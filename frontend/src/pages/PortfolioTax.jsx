@@ -1,6 +1,10 @@
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Alert, Box, Button, Checkbox, Divider, FormControlLabel, Stack, TableCell, TableRow, Typography } from '@mui/material';
+import {
+  Alert, Box, Button, Checkbox, Dialog, DialogActions, DialogContent, DialogTitle, Divider, FormControlLabel,
+  Stack, TableCell, TableRow, Typography,
+} from '@mui/material';
+import { ChevronRightRounded } from '@mui/icons-material';
 import { endpoint, useRemote, useSession } from '../api';
 import { dateLabel, inr, label, number, today } from '../format';
 import { DataTable, Field, PageHeader, Panel, RemoteState, SelectField } from '../ui';
@@ -15,11 +19,59 @@ const brokers = { ZERODHA: 'Zerodha', GROWW: 'Groww', MANUAL: 'Manual' };
 const moneyInput = { htmlInput: { min: 0, step: '0.0001' } };
 const pageSize = 25;
 
-function AmountRow({ title, amount, strong }) {
+function AmountRow({ title, amount, strong, onDetails }) {
   return <Stack direction="row" spacing={2} sx={{ justifyContent: 'space-between', alignItems: 'baseline' }}>
     <Typography variant="body2">{title}</Typography>
-    <Typography variant="body2" sx={{ fontWeight: strong ? 750 : 500, textAlign: 'right' }}>{inr(amount)}</Typography>
+    {onDetails ? <Button size="small" onClick={onDetails} aria-haspopup="dialog" aria-label={`View ${title.toLowerCase()} breakdown, ${inr(amount)}`}
+      sx={{ minWidth: 0, p: 0, flexShrink: 0, textDecoration: 'underline', '&:hover': { textDecoration: 'underline' } }}>
+      {inr(amount)}<ChevronRightRounded fontSize="small" />
+    </Button> : <Typography variant="body2" sx={{ fontWeight: strong ? 750 : 500, textAlign: 'right' }}>{inr(amount)}</Typography>}
   </Stack>;
+}
+
+function SaleLotsTable({ lots, empty = 'No matched sales for this financial year' }) {
+  const [page, setPage] = useState(0);
+  return <DataTable columns={['Instrument', 'Broker', 'Bought', 'Sold', 'Units', 'Net proceeds', 'Cost', 'Gain or loss', 'Term']}
+    rows={lots.slice(page * pageSize, (page + 1) * pageSize)} page={{ page, total: lots.length }} onPage={setPage}
+    empty={empty} render={(row) => <TableRow key={`${row.saleId}-${row.purchaseId}`}>
+      <TableCell>{row.instrument}</TableCell><TableCell>{brokers[row.broker] ?? row.broker}</TableCell>
+      <TableCell>{dateLabel(row.bought)}</TableCell><TableCell>{dateLabel(row.sold)}</TableCell>
+      <TableCell>{number(row.units)}</TableCell><TableCell>{inr(row.proceeds)}</TableCell>
+      <TableCell>{inr(row.cost)}</TableCell><TableCell>{inr(row.gain)}</TableCell><TableCell>{label(row.term)}</TableCell>
+    </TableRow>} />;
+}
+
+function GainContributionDialog({ report, term, onClose }) {
+  const [instrumentId, setInstrumentId] = useState('');
+  const shortTerm = term === 'SHORT_TERM';
+  const contributions = report.contributions[term];
+  const lots = report.lots.filter((lot) => lot.term === term && (instrumentId === '' || lot.instrumentId === instrumentId));
+  return <Dialog open fullWidth maxWidth="lg" onClose={onClose} aria-labelledby="tax-gain-breakdown-title">
+    <DialogTitle id="tax-gain-breakdown-title">{shortTerm ? 'Short-term' : 'Long-term'} equity gain or loss</DialogTitle>
+    <DialogContent dividers>
+      <Stack spacing={2}>
+        <AmountRow title={`FY ${report.year}–${String(report.year + 1).slice(-2)} net gain or loss`}
+          amount={shortTerm ? report.shortTermGain : report.longTermGain} strong />
+        <DataTable columns={['Investment', 'Realized gains', 'Realized losses', 'Net gain or loss']} rows={contributions}
+          empty="No realized equity sale lots for this term"
+          render={(row) => <TableRow key={row.instrumentId}>
+            <TableCell component="th" scope="row">{row.instrument}</TableCell>
+            <TableCell>{inr(row.gains)}</TableCell><TableCell>{inr(row.losses)}</TableCell>
+            <TableCell>{inr(row.netGain)}</TableCell>
+          </TableRow>} />
+        {contributions.length > 0 && <>
+          <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1.5} sx={{ justifyContent: 'space-between', alignItems: { sm: 'center' } }}>
+            <Typography variant="h2">Contributing sale lots</Typography>
+            {contributions.length > 1 && <SelectField label="Filter sale lots by investment" value={instrumentId}
+              onChange={setInstrumentId} optional placeholder="All investments" sx={{ minWidth: { sm: 250 } }}
+              options={contributions.map((row) => ({ value: row.instrumentId, label: row.instrument }))} />}
+          </Stack>
+          <SaleLotsTable key={instrumentId} lots={lots} />
+        </>}
+      </Stack>
+    </DialogContent>
+    <DialogActions><Button onClick={onClose}>Close</Button></DialogActions>
+  </Dialog>;
 }
 
 function TaxEstimate({ report }) {
@@ -99,16 +151,20 @@ function TaxEstimate({ report }) {
 
 function TaxYear({ year }) {
   const remote = useRemote(endpoint('/portfolio/tax', { year }));
-  const [page, setPage] = useState(0);
   const [reviewPage, setReviewPage] = useState(0);
+  const [term, setTerm] = useState(null);
   const data = remote.data;
   return <RemoteState {...remote} hasData={Boolean(data)}>
     {data && <Stack spacing={2}>
       <Box className="dashboard-lower">
         <Panel title={`FY ${year}–${String(year + 1).slice(-2)} activity`}>
           <Stack spacing={1} sx={{ px: 2.5, pb: 2.5 }}>
-            <AmountRow title="Short-term equity gain or loss" amount={data.shortTermGain} />
-            <AmountRow title="Long-term equity gain or loss" amount={data.longTermGain} />
+            <AmountRow title="Short-term equity gain or loss" amount={data.shortTermGain} onDetails={() => setTerm('SHORT_TERM')} />
+            <AmountRow title="Long-term equity gain or loss" amount={data.longTermGain} onDetails={() => setTerm('LONG_TERM')} />
+            {data.lots.some((lot) => lot.term === 'INTRADAY') && <>
+              <AmountRow title="Intraday gain or loss" amount={data.intradayGain} />
+              <Typography variant="caption" color="text.secondary">Reported separately from capital gains and dividends.</Typography>
+            </>}
             <AmountRow title="Recorded gross dividends" amount={data.grossDividends} />
             <Typography variant="body2" color="text.secondary">
               {data.saleCount} recorded {data.saleCount === 1 ? 'sale' : 'sales'} · {data.dividendCount} recorded {data.dividendCount === 1 ? 'dividend' : 'dividends'}
@@ -127,16 +183,9 @@ function TaxYear({ year }) {
           </TableRow>} />
       </Panel>}
       <Panel title="Realized sale lots" action={<Button component={Link} to="/imports">Import trades</Button>}>
-        <DataTable columns={['Instrument', 'Broker', 'Bought', 'Sold', 'Units', 'Net proceeds', 'Cost', 'Gain or loss', 'Term']}
-          rows={data.lots.slice(page * pageSize, (page + 1) * pageSize)} page={{ page, total: data.lots.length }} onPage={setPage}
-          empty="No matched sales for this financial year"
-          render={(row) => <TableRow key={`${row.saleId}-${row.purchaseId}`}>
-            <TableCell>{row.instrument}</TableCell><TableCell>{brokers[row.broker] ?? row.broker}</TableCell>
-            <TableCell>{dateLabel(row.bought)}</TableCell><TableCell>{dateLabel(row.sold)}</TableCell>
-            <TableCell>{number(row.units)}</TableCell><TableCell>{inr(row.proceeds)}</TableCell>
-            <TableCell>{inr(row.cost)}</TableCell><TableCell>{inr(row.gain)}</TableCell><TableCell>{label(row.term)}</TableCell>
-          </TableRow>} />
+        <SaleLotsTable lots={data.lots} />
       </Panel>
+      {term && <GainContributionDialog report={data} term={term} onClose={() => setTerm(null)} />}
     </Stack>}
   </RemoteState>;
 }
@@ -148,6 +197,7 @@ export function PortfolioTax() {
   const [yearInput, setYearInput] = useState(String(currentYear));
   return <>
     <PageHeader title="Portfolio tax" description="Review realized gains, dividends and a portfolio tax estimate for an Indian financial year.">
+      <Button component={Link} to="/imports/portfolio" variant="outlined">Upload Tax P&amp;L</Button>
       <Button component={Link} to="/portfolio" variant="outlined">Back to portfolio</Button>
     </PageHeader>
     <Box component="form" className="actions" sx={{ mb: 2 }} onSubmit={(event) => {

@@ -97,13 +97,23 @@ public class AmfiDirectory {
             .followRedirects(HttpClient.Redirect.NORMAL).build();
     private Snapshot current = new Snapshot(List.of());
     private Instant nextRefresh = Instant.EPOCH;
+    private Instant nextAttempt = Instant.EPOCH;
 
     AmfiDirectory(@Value("${app.amfi.url}") URI url) {
         this.url = url;
     }
 
     public synchronized Snapshot snapshot() {
-        if (Instant.now().isBefore(nextRefresh)) return current;
+        return snapshot(false);
+    }
+
+    synchronized Snapshot refresh() {
+        return snapshot(true);
+    }
+
+    private Snapshot snapshot(boolean refresh) {
+        var now = Instant.now();
+        if (now.isBefore(nextAttempt) || (!refresh && now.isBefore(nextRefresh))) return current;
         try {
             var response = http.send(HttpRequest.newBuilder(url).timeout(Duration.ofSeconds(15)).build(), HttpResponse.BodyHandlers.ofInputStream());
             try (var reader = new BufferedReader(new InputStreamReader(response.body(), StandardCharsets.UTF_8))) {
@@ -118,8 +128,9 @@ public class AmfiDirectory {
             LOG.warn("AMFI directory refresh failed: {}", exception.getMessage());
         } catch (InterruptedException exception) {
             Thread.currentThread().interrupt();
+        } finally {
+            nextAttempt = Instant.now().plus(RETRY_DELAY);
         }
-        nextRefresh = Instant.now().plus(RETRY_DELAY);
         return current;
     }
 

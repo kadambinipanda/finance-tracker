@@ -6,6 +6,7 @@ import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotNull;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.web.server.ResponseStatusException;
 
 import java.math.BigDecimal;
 import java.security.Principal;
@@ -18,20 +19,24 @@ class PortfolioController {
     private final InstrumentService instruments;
     private final ManualStockPrices prices;
     private final StockPriceRefresh stockPriceRefresh;
+    private final AmfiJob navRefresh;
     private final FiscalPortfolioReturns fiscalReturns;
     private final PortfolioTaxService tax;
 
     PortfolioController(PortfolioService portfolio, InstrumentService instruments, ManualStockPrices prices,
-                        StockPriceRefresh stockPriceRefresh, PortfolioTaxService tax, FiscalPortfolioReturns fiscalReturns) {
+                        StockPriceRefresh stockPriceRefresh, AmfiJob navRefresh, PortfolioTaxService tax,
+                        FiscalPortfolioReturns fiscalReturns) {
         this.portfolio = portfolio;
         this.instruments = instruments;
         this.prices = prices;
         this.stockPriceRefresh = stockPriceRefresh;
+        this.navRefresh = navRefresh;
         this.tax = tax;
         this.fiscalReturns = fiscalReturns;
     }
 
     record TargetInput(@NotNull List<@NotNull @Valid Target> targets) {}
+    record PriceRefresh(int holdings, int pricesReceived, int fundHoldings, int navsReceived, String stockWarning) {}
 
     @GetMapping("/instruments")
     Api.Page<InstrumentService.Instrument> instruments(@RequestParam(required = false) String search,
@@ -110,7 +115,15 @@ class PortfolioController {
     }
 
     @PostMapping("/portfolio/prices/refresh")
-    StockPriceRefresh.Result refreshStockPrices(Principal principal) {
-        return stockPriceRefresh.refresh(Api.user(principal));
+    PriceRefresh refreshPrices(Principal principal) {
+        long user = Api.user(principal);
+        var funds = navRefresh.refresh(user);
+        try {
+            var stocks = stockPriceRefresh.refresh(user);
+            return new PriceRefresh(stocks.holdings(), stocks.pricesReceived(), funds.holdings(), funds.navsReceived(), null);
+        } catch (ResponseStatusException exception) {
+            if (funds.holdings() == 0) throw exception;
+            return new PriceRefresh(0, 0, funds.holdings(), funds.navsReceived(), exception.getReason());
+        }
     }
 }

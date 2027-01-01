@@ -13,23 +13,28 @@ import java.time.LocalDate;
 import java.time.ZoneOffset;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.stream.Collectors;
 
 @Service
 class PortfolioTaxService {
     enum Regime { NEW, OLD_UNDER_60, OLD_60_TO_79, OLD_80_OR_OVER }
-    enum Term { SHORT_TERM, LONG_TERM, REVIEW }
+    enum Term { SHORT_TERM, LONG_TERM, INTRADAY, REVIEW }
 
     record EstimateInput(int year, @NotNull Regime regime, @NotNull BigDecimal otherTaxableIncome,
                          BigDecimal additionalDividends, BigDecimal taxWithheld, boolean confirmed) {}
-    record SaleLot(long saleId, long purchaseId, String instrument, String broker, LocalDate bought,
+    record SaleLot(long saleId, long purchaseId, long instrumentId, String instrument, String broker, LocalDate bought,
                    LocalDate sold, BigDecimal units, BigDecimal proceeds, BigDecimal cost, BigDecimal gain, Term term) {}
+    record GainContribution(long instrumentId, String instrument, BigDecimal gains, BigDecimal losses, BigDecimal netGain) {}
     record Review(long saleId, String instrument, String broker, LocalDate date, String reason) {}
-    record Report(int year, BigDecimal shortTermGain, BigDecimal longTermGain, BigDecimal grossDividends,
-                  int saleCount, int dividendCount, List<SaleLot> lots, List<Review> reviews, String estimateUnavailable) {}
+    record Report(int year, BigDecimal shortTermGain, BigDecimal longTermGain, BigDecimal intradayGain, BigDecimal grossDividends,
+                  int saleCount, int dividendCount, List<SaleLot> lots, List<Review> reviews, String estimateUnavailable,
+                  Map<Term, List<GainContribution>> contributions) {}
     record Estimate(BigDecimal taxableShortTermGain, BigDecimal taxableLongTermGain, BigDecimal longTermExemption,
                     BigDecimal grossDividends, BigDecimal shortTermTax, BigDecimal longTermTax, BigDecimal dividendTax,
                     BigDecimal cess, BigDecimal taxBeforeWithholding, BigDecimal taxWithheld, BigDecimal taxAfterWithholding) {}
@@ -55,6 +60,7 @@ class PortfolioTaxService {
         if (year < 1900 || year > currentYear) throw Api.invalid("Enter a financial year from 1900 through " + currentYear + ".");
         var start = LocalDate.of(year, 4, 1);
         var trades = portfolio.taxTrades(user, start, start.plusYears(1));
+        var intradayPurchases = PortfolioService.intradayPurchases(trades);
         var catalogue = instruments.byIds(trades.stream().filter(row -> row.type() == PortfolioMath.Side.SELL)
                 .map(TaxTrade::instrumentId).distinct().toList());
         var books = new HashMap<Book, Deque<Purchase>>();
@@ -68,6 +74,14 @@ class PortfolioTaxService {
             if (trade.type() == PortfolioMath.Side.DIVIDEND) {
                 dividends = dividends.add(trade.units().multiply(trade.price()));
                 dividendCount++;
+                continue;
+            }
+            if (intradayPurchases.containsKey(trade.intradaySaleId())) {
+                if (trade.type() == PortfolioMath.Side.SELL && !trade.date().isBefore(start)) {
+                    sales++;
+                    lots.add(lot(trade, intradayPurchases.get(trade.id()), catalogue.get(trade.instrumentId()),
+                            trade.units(), Term.INTRADAY));
+                }
                 continue;
             }
             var book = new Book(trade.instrumentId(), trade.broker());
@@ -96,12 +110,14 @@ class PortfolioTaxService {
         String unavailable = null;
         if (rates(year) == null) unavailable = "Tax rates are available for FY 2023–24 through FY 2026–27. The trade report is available for the year you selected.";
         else if (!reviews.isEmpty()) unavailable = "Resolve the sales marked for review before estimating portfolio tax.";
-        else if (year == 2024 && lots.stream().anyMatch(row -> row.sold().isBefore(RATES_CHANGE))
-                && lots.stream().anyMatch(row -> !row.sold().isBefore(RATES_CHANGE))) {
+        else if (year == 2024 && lots.stream().filter(PortfolioTaxService::capitalGain).anyMatch(row -> row.sold().isBefore(RATES_CHANGE))
+                && lots.stream().filter(PortfolioTaxService::capitalGain).anyMatch(row -> !row.sold().isBefore(RATES_CHANGE))) {
             unavailable = "This year includes sales in both rate periods around 23 July 2024. Use the broker Tax P&L for the split-year estimate.";
         }
-        return new Report(year, Money.round(shortTerm), Money.round(longTerm), Money.round(dividends), sales, dividendCount,
-                List.copyOf(lots), List.copyOf(reviews), unavailable);
+        return new Report(year, Money.round(shortTerm), Money.round(longTerm), Money.round(total(lots, Term.INTRADAY)),
+                Money.round(dividends), sales, dividendCount,
+                List.copyOf(lots), List.copyOf(reviews), unavailable,
+                Map.of(Term.SHORT_TERM, contributions(lots, Term.SHORT_TERM), Term.LONG_TERM, contributions(lots, Term.LONG_TERM)));
     }
 
     private static List<SaleLot> match(TaxTrade sale, Deque<Purchase> inventory, InstrumentService.Instrument instrument) {
@@ -111,19 +127,27 @@ class PortfolioTaxService {
             var purchase = inventory.removeFirst();
             var buy = purchase.trade();
             var units = purchase.remaining().min(remaining);
-            var feeShare = sale.fees().multiply(units).divide(sale.units(), MC);
-            var cost = units.multiply(buy.price()).add(buy.fees().multiply(units).divide(buy.units(), MC));
-            var proceeds = units.multiply(sale.price()).subtract(feeShare);
             boolean longTerm = sale.date().isAfter(buy.date().plusYears(1));
             boolean needsReview = instrument.assetClass() != InstrumentService.AssetClass.EQUITY
                     || buy.date().equals(sale.date()) || (longTerm && buy.date().isBefore(GRANDFATHERING_CUTOFF));
             var term = needsReview ? Term.REVIEW : longTerm ? Term.LONG_TERM : Term.SHORT_TERM;
-            matched.add(new SaleLot(sale.id(), buy.id(), instrument.name(), sale.broker(), buy.date(), sale.date(), units,
-                    Money.round(proceeds), Money.round(cost), Money.round(proceeds.subtract(cost)), term));
+            matched.add(lot(sale, buy, instrument, units, term));
             remaining = remaining.subtract(units);
             if (purchase.remaining().compareTo(units) > 0) inventory.addFirst(new Purchase(buy, purchase.remaining().subtract(units)));
         }
         return matched;
+    }
+
+    private static SaleLot lot(TaxTrade sale, TaxTrade buy, InstrumentService.Instrument instrument, BigDecimal units, Term term) {
+        var feeShare = sale.fees().multiply(units).divide(sale.units(), MC);
+        var cost = units.multiply(buy.price()).add(buy.fees().multiply(units).divide(buy.units(), MC));
+        var proceeds = units.multiply(sale.price()).subtract(feeShare);
+        return new SaleLot(sale.id(), buy.id(), instrument.id(), instrument.name(), sale.broker(), buy.date(), sale.date(), units,
+                Money.round(proceeds), Money.round(cost), Money.round(proceeds.subtract(cost)), term);
+    }
+
+    private static boolean capitalGain(SaleLot lot) {
+        return lot.term() == Term.LONG_TERM || lot.term() == Term.SHORT_TERM;
     }
 
     private static String reviewReason(List<SaleLot> lots, InstrumentService.Instrument instrument, TaxTrade sale,
@@ -139,6 +163,26 @@ class PortfolioTaxService {
         return lots.stream().filter(row -> row.term() == term).map(SaleLot::gain).reduce(Money.ZERO, BigDecimal::add);
     }
 
+    private static List<GainContribution> contributions(List<SaleLot> lots, Term term) {
+        var byInstrument = lots.stream().filter(row -> row.term() == term)
+                .collect(Collectors.groupingBy(SaleLot::instrumentId));
+        return byInstrument.values().stream().map(PortfolioTaxService::contribution)
+                .sorted(Comparator.<GainContribution, BigDecimal>comparing(row -> row.netGain().abs()).reversed()
+                        .thenComparing(GainContribution::instrument).thenComparingLong(GainContribution::instrumentId))
+                .toList();
+    }
+
+    private static GainContribution contribution(List<SaleLot> lots) {
+        var gains = Money.ZERO;
+        var losses = Money.ZERO;
+        for (var lot : lots) {
+            gains = gains.add(lot.gain().max(Money.ZERO));
+            losses = losses.add(lot.gain().min(Money.ZERO));
+        }
+        var first = lots.getFirst();
+        return new GainContribution(first.instrumentId(), first.instrument(), gains, losses, gains.add(losses));
+    }
+
     @Transactional(readOnly = true)
     public Estimate estimate(long user, EstimateInput input) {
         if (!input.confirmed()) throw Api.invalid("Confirm the trade history and fee basis before estimating tax.");
@@ -147,7 +191,8 @@ class PortfolioTaxService {
         var income = nonnegative(input.otherTaxableIncome());
         var dividends = report.grossDividends().add(nonnegative(input.additionalDividends()));
         var withheld = nonnegative(input.taxWithheld());
-        var rates = report.year() == 2024 && report.lots().stream().anyMatch(row -> row.sold().isBefore(RATES_CHANGE))
+        var rates = report.year() == 2024 && report.lots().stream().filter(PortfolioTaxService::capitalGain)
+                .anyMatch(row -> row.sold().isBefore(RATES_CHANGE))
                 ? new Rates(15, 100, 125_000) : rates(report.year());
         var shortTerm = report.shortTermGain().max(Money.ZERO);
         var longTerm = report.longTermGain().add(report.shortTermGain().min(Money.ZERO)).max(Money.ZERO);

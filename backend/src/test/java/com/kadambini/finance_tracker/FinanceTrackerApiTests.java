@@ -15,7 +15,7 @@ import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
-import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
+import org.springframework.test.web.servlet.request.AbstractMockHttpServletRequestBuilder;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -254,10 +254,23 @@ class FinanceTrackerApiTests {
                 .param("id", instrument).update();
         send(get(API + "/portfolio/holdings"), first, null).andExpect(jsonPath("$.items[0].priceDate").value("2026-01-05"))
                 .andExpect(jsonPath("$.items[0].currentValue").value("1250.0000"));
+        assertEquals(0, count("target_allocations", first.id()));
         send(put(API + "/portfolio/targets"), first, Map.of("targets",
-                List.of(Map.of("assetClass", "EQUITY", "targetPercent", "100", "driftThreshold", "5"))))
+                List.of(Map.of("assetClass", "EQUITY", "targetPercent", "75", "driftThreshold", "5"),
+                        Map.of("assetClass", "DEBT", "targetPercent", "25", "driftThreshold", "5"))))
                 .andExpect(status().isOk());
+        assertEquals(2, count("target_allocations", first.id()));
         send(get(API + "/portfolio/targets"), second, null).andExpect(jsonPath("$").isEmpty());
+        send(get(API + "/portfolio/allocation"), first, null).andExpect(status().isOk())
+                .andExpect(jsonPath("$[0].assetClass").value("DEBT"))
+                .andExpect(jsonPath("$[0].drifted").value(true));
+        send(get(API + "/portfolio/rebalance"), first, null).andExpect(status().isOk())
+                .andExpect(jsonPath("$[0].amount").value("312.5000"))
+                .andExpect(jsonPath("$[1].amount").value("-312.5000"));
+        send(get(API + "/portfolio/rebalance").param("newMoney", "100"), first, null).andExpect(status().isOk())
+                .andExpect(jsonPath("$.length()").value(1))
+                .andExpect(jsonPath("$[0].assetClass").value("DEBT"))
+                .andExpect(jsonPath("$[0].amount").value("100.0000"));
     }
 
     @Test
@@ -436,6 +449,210 @@ class FinanceTrackerApiTests {
     }
 
     @Test
+    void importsZerodhaExternalEquityWithoutInventingAnExecutionExchange() throws Exception {
+        var owner = person();
+        String code = "EXTERNAL" + UUID.randomUUID().toString().substring(0, 8);
+        long instrument = stock(owner, code);
+        assertEquals(0, count("investment_transactions", owner.id()));
+        String csv = "Symbol,Exchange,Segment,Trade Date,Trade Type,Quantity,Price,Trade ID,expiry_date\n"
+                + code + ",UNKNOWN,EQ,2025-09-12,buy,2,134.10,EXT1\n";
+        var mapping = read(send(post(API + "/imports/mapping"), owner, Map.of("source", "ZERODHA", "csv", csv))).get("suggested");
+        var request = Map.of("source", "ZERODHA", "csv", csv, "mapping", mapping);
+        var preview = read(send(post(API + "/imports"), owner, request).andExpect(status().isCreated())
+                .andExpect(jsonPath("$.rows[0].state").value("READY")));
+        long batch = preview.get("batch").get("id").asLong();
+        send(post(API + "/imports/" + batch + "/commit"), owner, null)
+                .andExpect(status().isOk()).andExpect(jsonPath("$.importedRows").value(1));
+        assertEquals(1, count("investment_transactions", owner.id()));
+        assertEquals(instrument, db.sql("SELECT instrument_id FROM investment_transactions WHERE user_id = :user AND execution_exchange IS NULL")
+                .param("user", owner.id()).query(Long.class).single());
+        send(post(API + "/imports"), owner, request).andExpect(status().isCreated())
+                .andExpect(jsonPath("$.batch.duplicateRows").value(1));
+    }
+
+    @Test
+    void identifiesIntradayEvidenceAndAppliesOnlyMatchesForTheSignedInUser() throws Exception {
+        var owner = person();
+        var other = person();
+        assertEquals(0, count("investment_transactions", owner.id()));
+        importVerifiedEquity(owner, """
+                EXAMPLE,INE000A01001,NSE,2025-11-28,BUY,1,120,A1
+                EXAMPLE,INE000A01001,NSE,2025-11-28,SELL,1,115,A2
+                """, 2);
+        assertEquals(2, count("investment_transactions", owner.id()));
+        assertEquals(0, count("stock_intraday_matches", owner.id()));
+        var workbook = reconciliationWorkbook(List.of(
+                List.of("Equity - Intraday"),
+                List.of("Symbol", "ISIN", "Entry Date", "Exit Date", "Quantity", "Buy Value", "Sell Value"),
+                List.of("EXAMPLE", "INE000A01001", "2025-11-28", "2025-11-28", "1", "120.00", "115.00"),
+                List.of(),
+                List.of("Equity - Short Term"),
+                List.of("Symbol", "ISIN", "Entry Date", "Exit Date", "Quantity", "Buy Value", "Sell Value"),
+                List.of("EXAMPLE", "INE000A01001", "2025-11-28", "2025-11-28", "1", "120.00", "115.00")));
+        String path = API + "/portfolio/reconciliation";
+        var review = read(send(multipart(path + "/preview").file(workbook), owner, null)
+                .andExpect(status().isOk()).andExpect(jsonPath("$.kind").value("TAX_PNL"))
+                .andExpect(jsonPath("$.ready").value(1)).andExpect(jsonPath("$.rows.length()").value(1)));
+        String revision = review.get("revision").asText();
+        send(multipart(path + "/apply").file(workbook).param("revision", revision), other, null)
+                .andExpect(status().isConflict());
+        assertEquals(0, count("stock_intraday_matches", owner.id()));
+        send(multipart(path + "/apply").file(workbook).param("revision", revision), owner, null)
+                .andExpect(status().isOk()).andExpect(jsonPath("$.intradayMatches").value(1));
+        assertEquals(1, count("stock_intraday_matches", owner.id()));
+        assertEquals(0, count("stock_intraday_matches", other.id()));
+        send(multipart(path + "/apply").file(workbook).param("revision", revision), owner, null).andExpect(status().isConflict());
+        send(multipart(path + "/preview").file(workbook), owner, null).andExpect(status().isOk())
+                .andExpect(jsonPath("$.rows[0].state").value("MATCHED"));
+        send(get(API + "/portfolio/tax?year=2025"), owner, null).andExpect(status().isOk())
+                .andExpect(jsonPath("$.reviews").isEmpty())
+                .andExpect(jsonPath("$.intradayGain").value("-5.0000"))
+                .andExpect(jsonPath("$.shortTermGain").value("0.0000"));
+    }
+
+    @Test
+    void reconcilesOnlyHoldingsThatAgreeWithVerifiedActionsAndImportedCost() throws Exception {
+        var owner = person();
+        assertEquals(0, count("investment_transactions", owner.id()));
+        importVerifiedEquity(owner, """
+                BAJFINANCE,INE296A01024,BSE,2025-01-02,BUY,1,1000,B1
+                BAJFINANCE,INE296A01032,NSE,2025-08-01,BUY,2,100,B2
+                HDFCBANK,INE040A01034,NSE,2025-01-05,BUY,3,200,H1
+                """, 3);
+        assertEquals(3, count("investment_transactions", owner.id()));
+        assertEquals(0, count("stock_corporate_actions", owner.id()));
+        var workbook = reconciliationWorkbook(List.of(
+                List.of("Equity Holdings Statement as on 2025-12-31"),
+                List.of(),
+                List.of("Symbol", "ISIN", "Quantity Available", "Quantity Discrepant", "Quantity Pledged (Margin)",
+                        "Quantity Pledged (Loan)", "Average Price"),
+                List.of("BAJFINANCE", "INE296A01032", "12", "0", "0", "0", "100"),
+                List.of("HDFCBANK", "INE040A01034", "6", "0", "0", "0", "105")));
+        String path = API + "/portfolio/reconciliation";
+        var review = read(send(multipart(path + "/preview").file(workbook), owner, null)
+                .andExpect(status().isOk()).andExpect(jsonPath("$.kind").value("HOLDINGS"))
+                .andExpect(jsonPath("$.ready").value(1)).andExpect(jsonPath("$.rows[0].state").value("READY"))
+                .andExpect(jsonPath("$.rows[1].state").value("REVIEW")));
+        assertEquals(0, count("stock_corporate_actions", owner.id()));
+        send(multipart(path + "/apply").file(workbook).param("revision", review.get("revision").asText()), owner, null)
+                .andExpect(status().isOk()).andExpect(jsonPath("$.corporateActions").value(1));
+        assertEquals(1, count("stock_corporate_actions", owner.id()));
+        assertEquals(3, count("investment_transactions", owner.id()));
+        send(multipart(path + "/preview").file(workbook), owner, null).andExpect(status().isOk())
+                .andExpect(jsonPath("$.ready").value(0)).andExpect(jsonPath("$.rows[0].state").value("MATCHED"));
+    }
+
+    private MockMultipartFile reconciliationWorkbook(List<List<String>> rows) throws Exception {
+        try (var workbook = new XSSFWorkbook(); var bytes = new ByteArrayOutputStream()) {
+            var sheet = workbook.createSheet("Report");
+            for (int i = 0; i < rows.size(); i++) {
+                var row = sheet.createRow(i);
+                for (int j = 0; j < rows.get(i).size(); j++) row.createCell(j + 1).setCellValue(rows.get(i).get(j));
+            }
+            workbook.write(bytes);
+            return new MockMultipartFile("file", "zerodha-report.xlsx",
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", bytes.toByteArray());
+        }
+    }
+
+    private void importVerifiedEquity(Person owner, String rows, int count) throws Exception {
+        String csv = "Symbol,ISIN,Exchange,Trade Date,Trade Type,Quantity,Price,Trade ID\n" + rows;
+        var mapping = read(send(post(API + "/imports/mapping"), owner, Map.of("source", "ZERODHA", "csv", csv))).get("suggested");
+        var batch = read(send(post(API + "/imports"), owner, Map.of("source", "ZERODHA", "csv", csv, "mapping", mapping))
+                .andExpect(status().isCreated())).get("batch").get("id").asLong();
+        send(post(API + "/imports/" + batch + "/commit"), owner, null)
+                .andExpect(status().isOk()).andExpect(jsonPath("$.importedRows").value(count));
+    }
+
+    @Test
+    void keepsVerifiedIntradayExecutionsOutOfDeliveryLots() throws Exception {
+        var owner = person();
+        var code = "INTRA" + UUID.randomUUID().toString().substring(0, 8);
+        long instrument = stock(owner, code);
+        assertEquals(0, count("investment_transactions", owner.id()));
+        assertEquals(0, count("stock_intraday_matches", owner.id()));
+        send(post(API + "/investments"), owner, Map.of("instrumentId", instrument, "type", "BUY",
+                "date", "2025-11-27", "units", "1", "price", "100", "fees", "0")).andExpect(status().isCreated());
+        long intradayBuy = read(send(post(API + "/investments"), owner, Map.of("instrumentId", instrument,
+                "type", "BUY", "date", "2025-11-28", "units", "1", "price", "120", "fees", "0"))
+                .andExpect(status().isCreated())).get("id").asLong();
+        long intradaySale = read(send(post(API + "/investments"), owner, Map.of("instrumentId", instrument,
+                "type", "SELL", "date", "2025-11-28", "units", "1", "price", "115", "fees", "0"))
+                .andExpect(status().isCreated())).get("id").asLong();
+        assertEquals(3, count("investment_transactions", owner.id()));
+        db.sql("INSERT INTO stock_intraday_matches (user_id, purchase_id, sale_id) VALUES (:user, :buy, :sale)")
+                .param("user", owner.id()).param("buy", intradayBuy).param("sale", intradaySale).update();
+        assertEquals(1, count("stock_intraday_matches", owner.id()));
+        send(get(API + "/portfolio/holdings"), owner, null).andExpect(status().isOk())
+                .andExpect(jsonPath("$.items[0].units").value("1.000000"))
+                .andExpect(jsonPath("$.items[0].costBasis").value("100.0000"));
+        send(post(API + "/investments"), owner, Map.of("instrumentId", instrument,
+                "type", "SELL", "date", "2026-01-05", "units", "1", "price", "140", "fees", "0")).andExpect(status().isCreated());
+        assertEquals(4, count("investment_transactions", owner.id()));
+        send(get(API + "/portfolio/tax?year=2025"), owner, null).andExpect(status().isOk())
+                .andExpect(jsonPath("$.reviews").isEmpty())
+                .andExpect(jsonPath("$.lots[0].term").value("INTRADAY"))
+                .andExpect(jsonPath("$.lots[1].bought").value("2025-11-27"))
+                .andExpect(jsonPath("$.intradayGain").value("-5.0000"))
+                .andExpect(jsonPath("$.shortTermGain").value("40.0000"));
+        send(post(API + "/portfolio/tax/estimate"), owner, Map.of("year", 2025, "regime", "NEW",
+                "otherTaxableIncome", "800000", "confirmed", true)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.shortTermTax").value("8.0000"));
+    }
+
+    @Test
+    void valuesSplitAndBonusSharesWithoutRewritingTrades() throws Exception {
+        var owner = person();
+        var other = person();
+        String code = "ACTION" + UUID.randomUUID().toString().substring(0, 8);
+        long current = stock(owner, code);
+        long legacy = read(send(post(API + "/instruments"), owner,
+                Map.of("type", "STOCK", "code", code, "name", "Example Equity", "exchange", "BSE", "assetClass", "EQUITY"))
+                .andExpect(status().isCreated())).get("id").asLong();
+        assertEquals(0, count("investment_transactions", owner.id()));
+        assertEquals(0, count("stock_corporate_actions", owner.id()));
+        send(post(API + "/investments"), owner, Map.of("instrumentId", legacy, "type", "BUY", "date", "2025-03-01",
+                "units", "3", "price", "100", "fees", "0")).andExpect(status().isCreated());
+        send(post(API + "/investments"), other, Map.of("instrumentId", legacy, "type", "BUY", "date", "2025-03-01",
+                "units", "3", "price", "100", "fees", "0")).andExpect(status().isCreated());
+        db.sql("""
+                INSERT INTO stock_corporate_actions
+                    (user_id, legacy_instrument_id, current_instrument_id, effective_date, split_ratio, bonus_date, bonus_per_share)
+                VALUES (:user, :legacy, :current, DATE '2025-06-16', 2, DATE '2025-06-17', 4)
+                """).param("user", owner.id()).param("legacy", legacy).param("current", current).update();
+        assertEquals(1, count("stock_corporate_actions", owner.id()));
+        send(post(API + "/investments"), owner, Map.of("instrumentId", current, "type", "BUY", "date", "2025-08-01",
+                "units", "13", "price", "20", "fees", "0")).andExpect(status().isCreated());
+        send(post(API + "/investments"), owner, Map.of("instrumentId", current, "type", "SELL", "date", "2026-03-20",
+                "units", "3", "price", "25", "fees", "0")).andExpect(status().isCreated());
+        assertEquals(3, count("investment_transactions", owner.id()));
+        assertAmount("3", db.sql("SELECT units FROM investment_transactions WHERE user_id = :user AND instrument_id = :legacy")
+                .param("user", owner.id()).param("legacy", legacy).query(BigDecimal.class).single());
+        db.sql("""
+                INSERT INTO price_history (instrument_id, price_date, price)
+                VALUES (:legacy, DATE '2025-03-31', 100), (:current, DATE '2026-03-31', 25)
+                """).param("legacy", legacy).param("current", current).update();
+
+        var holding = read(send(get(API + "/portfolio/holdings"), owner, null).andExpect(status().isOk())
+                .andExpect(jsonPath("$.total").value(1))
+                .andExpect(jsonPath("$.items[0].instrument.id").value(current))
+                .andExpect(jsonPath("$.items[0].costBasis").value("410.0000"))
+                .andExpect(jsonPath("$.items[0].currentValue").value("1000.0000"))).get("items").get(0);
+        assertAmount("40", new BigDecimal(holding.get("units").asText()));
+        send(get(API + "/portfolio/holdings"), other, null).andExpect(status().isOk())
+                .andExpect(jsonPath("$.items[0].instrument.id").value(legacy))
+                .andExpect(jsonPath("$.items[0].units").value("3.000000"));
+        send(get(API + "/portfolio/returns?year=2025"), owner, null).andExpect(status().isOk())
+                .andExpect(jsonPath("$.opening.value").value("300.0000"))
+                .andExpect(jsonPath("$.closing.value").value("1000.0000"))
+                .andExpect(jsonPath("$.gain").value("515.0000"));
+        send(get(API + "/portfolio/tax?year=2025"), owner, null).andExpect(status().isOk())
+                .andExpect(jsonPath("$.reviews").isEmpty())
+                .andExpect(jsonPath("$.lots[0].cost").value("150.0000"))
+                .andExpect(jsonPath("$.longTermGain").value("-75.0000"));
+    }
+
+    @Test
     void calculatesFinancialYearReturnsWithOpeningAndClosingPrices() throws Exception {
         var owner = person();
         long instrument = stock(owner, "FY" + UUID.randomUUID().toString().substring(0, 8));
@@ -568,14 +785,25 @@ class FinanceTrackerApiTests {
                 .andExpect(jsonPath("$.saleCount").value(2)).andExpect(jsonPath("$.lots.length()").value(3))
                 .andExpect(jsonPath("$.lots[0].broker").value("GROWW"))
                 .andExpect(jsonPath("$.lots[0].bought").value("2025-10-01"))
+                .andExpect(jsonPath("$.lots[0].instrumentId").value(instrument))
                 .andExpect(jsonPath("$.lots[1].broker").value("ZERODHA"))
                 .andExpect(jsonPath("$.lots[1].bought").value("2023-12-30"))
                 .andExpect(jsonPath("$.shortTermGain").value("20000.0000"))
                 .andExpect(jsonPath("$.longTermGain").value("160000.0000"))
+                .andExpect(jsonPath("$.contributions.SHORT_TERM.length()").value(1))
+                .andExpect(jsonPath("$.contributions.SHORT_TERM[0].instrumentId").value(instrument))
+                .andExpect(jsonPath("$.contributions.SHORT_TERM[0].gains").value("30000.0000"))
+                .andExpect(jsonPath("$.contributions.SHORT_TERM[0].losses").value("-10000.0000"))
+                .andExpect(jsonPath("$.contributions.SHORT_TERM[0].netGain").value("20000.0000"))
+                .andExpect(jsonPath("$.contributions.LONG_TERM.length()").value(1))
+                .andExpect(jsonPath("$.contributions.LONG_TERM[0].instrumentId").value(instrument))
+                .andExpect(jsonPath("$.contributions.LONG_TERM[0].netGain").value("160000.0000"))
                 .andExpect(jsonPath("$.grossDividends").value("10000.0000"));
         send(get(path + "?year=2024"), owner, null).andExpect(status().isOk()).andExpect(jsonPath("$.lots").isEmpty());
         send(get(path + "?year=2025"), other, null).andExpect(status().isOk())
-                .andExpect(jsonPath("$.lots").isEmpty()).andExpect(jsonPath("$.grossDividends").value("0.0000"));
+                .andExpect(jsonPath("$.lots").isEmpty()).andExpect(jsonPath("$.grossDividends").value("0.0000"))
+                .andExpect(jsonPath("$.contributions.SHORT_TERM").isEmpty())
+                .andExpect(jsonPath("$.contributions.LONG_TERM").isEmpty());
         send(post(path + "/estimate"), owner, Map.of("year", 2025, "regime", "NEW", "otherTaxableIncome", "795000",
                 "additionalDividends", "10000", "taxWithheld", "900", "confirmed", true)).andExpect(status().isOk())
                 .andExpect(jsonPath("$.longTermExemption").value("125000.0000"))
@@ -584,6 +812,38 @@ class FinanceTrackerApiTests {
                 .andExpect(jsonPath("$.dividendTax").value("1750.0000"))
                 .andExpect(jsonPath("$.cess").value("405.0000"))
                 .andExpect(jsonPath("$.taxAfterWithholding").value("9630.0000"));
+    }
+
+    @Test
+    void estimatesTaxForAVerifiedDomesticEquityIndexFund() throws Exception {
+        var owner = person();
+        String code = "147623";
+        assertEquals("EQUITY", db.sql("SELECT asset_class FROM instruments WHERE type = 'MF' AND code = :code")
+                .param("code", code).query(String.class).single());
+        assertEquals(0, count("investment_transactions", owner.id()));
+
+        // AMFI may supply no category beyond Index Funds. Keep the verified catalogue classification.
+        doReturn(mock(AmfiDirectory.Snapshot.class)).when(amfi).snapshot();
+        String csv = """
+                scheme code,trade date,trade type,quantity,nav,trade id
+                147623,2024-10-07,BUY,12,40,MFB1
+                147623,2025-12-15,SELL,12,45,MFS1
+                """;
+        var mapping = read(send(post(API + "/imports/mapping"), owner, Map.of("source", "ZERODHA", "csv", csv)))
+                .get("suggested");
+        var preview = read(send(post(API + "/imports"), owner,
+                Map.of("source", "ZERODHA", "csv", csv, "mapping", mapping)));
+        send(post(API + "/imports/" + preview.get("batch").get("id").asLong() + "/commit"), owner, null)
+                .andExpect(status().isOk()).andExpect(jsonPath("$.importedRows").value(2));
+        assertEquals(2, count("investment_transactions", owner.id()));
+
+        String path = API + "/portfolio/tax";
+        send(get(path + "?year=2025"), owner, null).andExpect(status().isOk())
+                .andExpect(jsonPath("$.reviews").isEmpty())
+                .andExpect(jsonPath("$.lots[0].term").value("LONG_TERM"))
+                .andExpect(jsonPath("$.longTermGain").value("60.0000"));
+        send(post(path + "/estimate"), owner, Map.of("year", 2025, "regime", "NEW",
+                "otherTaxableIncome", "800000", "confirmed", true)).andExpect(status().isOk());
     }
 
     @Test
@@ -1126,7 +1386,7 @@ class FinanceTrackerApiTests {
                 .param("user", user).query(Integer.class).single();
     }
 
-    private ResultActions send(MockHttpServletRequestBuilder builder, Person user, Object body) throws Exception {
+    private ResultActions send(AbstractMockHttpServletRequestBuilder<?> builder, Person user, Object body) throws Exception {
         if (user != null) {
             builder.header("Authorization", "Bearer " + user.token());
         }

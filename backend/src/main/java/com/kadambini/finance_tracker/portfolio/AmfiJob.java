@@ -6,9 +6,15 @@ import org.springframework.scheduling.annotation.EnableScheduling;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
+import java.time.LocalDate;
+import java.time.ZoneId;
+import java.util.Map;
+
 @Component
 @EnableScheduling
 class AmfiJob {
+    record Result(int holdings, int navsReceived) {}
+
     private static final Logger LOG = LoggerFactory.getLogger(AmfiJob.class);
 
     private final InstrumentService instruments;
@@ -21,15 +27,23 @@ class AmfiJob {
         this.directory = directory;
     }
 
+    @Scheduled(initialDelay = 12_000)
     @Scheduled(cron = "${app.amfi.cron}", zone = "UTC")
     void refresh() {
         var funds = instruments.mutualFunds();
-        if (funds.isEmpty()) {
-            return;
-        }
-        var quotes = directory.snapshot().quotes(funds);
-        if (quotes.isEmpty()) return;
-        prices.save(quotes);
-        LOG.info("Saved {} AMFI NAV records for {} tracked schemes", quotes.size(), funds.size());
+        var result = refresh(funds);
+        if (result.holdings() > 0) LOG.info("Received AMFI NAVs for {} of {} tracked schemes",
+                result.navsReceived(), result.holdings());
+    }
+
+    Result refresh(long user) {
+        return refresh(instruments.heldMutualFunds(user, LocalDate.now(ZoneId.of("Asia/Kolkata"))));
+    }
+
+    private Result refresh(Map<String, Long> funds) {
+        if (funds.isEmpty()) return new Result(0, 0);
+        var quotes = directory.refresh().quotes(funds);
+        if (!quotes.isEmpty()) prices.save(quotes);
+        return new Result(funds.size(), quotes.size());
     }
 }

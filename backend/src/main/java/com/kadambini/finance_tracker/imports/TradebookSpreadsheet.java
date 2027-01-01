@@ -101,7 +101,7 @@ final class TradebookSpreadsheet {
         return new Result(sheets, index, buffer.toString(), List.copyOf(rowNumbers));
     }
 
-    private static String value(Cell cell) {
+    static String value(Cell cell) {
         if (cell == null) return "";
         return switch (cellType(cell)) {
             case STRING -> cell.getStringCellValue().strip();

@@ -4,6 +4,8 @@ import com.kadambini.finance_tracker.common.Money;
 import com.kadambini.finance_tracker.portfolio.InstrumentService.Exchange;
 import com.kadambini.finance_tracker.portfolio.InstrumentService.HeldStock;
 import com.kadambini.finance_tracker.portfolio.PriceProvider.Quote;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import tools.jackson.core.JacksonException;
@@ -26,9 +28,11 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.stream.Collectors;
 
 @Component
 class DalalOsQuotes {
+    private static final Logger LOG = LoggerFactory.getLogger(DalalOsQuotes.class);
     private static final String API = "https://mcp.dalalos.in/v1";
     private static final int BATCH_SIZE = 20;
     private static final BigDecimal PRICE_LIMIT = new BigDecimal("1000000000000000");
@@ -62,10 +66,26 @@ class DalalOsQuotes {
             var body = request("/quotes?symbols=" + URLEncoder.encode(String.join(",", batch), StandardCharsets.UTF_8));
             result.addAll(readBatch(body.path("data"), byQuery, asOf));
         }
+        var received = result.stream().map(Quote::instrumentId).collect(Collectors.toSet());
+        for (var stock : stocks) {
+            if (!usesSecurityHistory(stock) || received.contains(stock.id())) continue;
+            try {
+                historicalClose(stock, asOf.minusDays(7), asOf).ifPresent(result::add);
+            } catch (RateLimited exception) {
+                LOG.warn("DalalOS rate-limited the ETF closing price lookup");
+                break;
+            } catch (IOException exception) {
+                LOG.warn("Could not retrieve an ETF closing price: {}", exception.getMessage());
+            }
+        }
         return result;
     }
 
     Optional<Quote> historicalClose(HeldStock stock, LocalDate from, LocalDate to) throws IOException, InterruptedException {
+        if (usesSecurityHistory(stock)) {
+            var isin = URLEncoder.encode(stock.isin(), StandardCharsets.UTF_8);
+            return readSecurityHistory(request("/security-history/" + isin + "?from=" + from + "&to=" + to), stock, from, to);
+        }
         if (stock.isin() == null && stock.exchange() == Exchange.BSE && !stock.code().matches("[0-9]{6}")) {
             return Optional.empty();
         }
@@ -78,17 +98,35 @@ class DalalOsQuotes {
         if (!matchesInstrument || !series.path("currency").asText().equals("INR")
                 || !series.path("adjusted").isBoolean() || series.path("adjusted").asBoolean()) return Optional.empty();
 
+        return latestClose(series.path("bars"), "date", stock.id(), from, to, false);
+    }
+
+    private static boolean usesSecurityHistory(HeldStock stock) {
+        return stock.exchange() == Exchange.NSE && stock.isin() != null && stock.isin().startsWith("INF");
+    }
+
+    static Optional<Quote> readSecurityHistory(JsonNode body, HeldStock stock, LocalDate from, LocalDate to) {
+        var series = body.path("data");
+        if (!usesSecurityHistory(stock) || !body.path("source").asText().equals("nse")
+                || !stock.isin().equals(series.path("isin").asText())
+                || !series.path("adjusted").isBoolean() || series.path("adjusted").asBoolean()) return Optional.empty();
+        return latestClose(series.path("results"), "trade_date", stock.id(), from, to, true);
+    }
+
+    private static Optional<Quote> latestClose(JsonNode bars, String dateField, long id, LocalDate from, LocalDate to,
+                                               boolean requireEquitySeries) {
         Quote latest = null;
-        for (var bar : series.path("bars")) {
+        for (var bar : bars) {
+            if (requireEquitySeries && !bar.path("series").asText().equals("EQ")) continue;
             LocalDate date;
             try {
-                date = LocalDate.parse(bar.path("date").asText());
+                date = LocalDate.parse(bar.path(dateField).asText());
             } catch (DateTimeParseException invalidDate) {
                 continue;
             }
             var close = validPrice(bar.path("close"));
             if (close != null && !date.isBefore(from) && !date.isAfter(to) && (latest == null || date.isAfter(latest.date()))) {
-                latest = new Quote(stock.id(), date, close);
+                latest = new Quote(id, date, close);
             }
         }
         return Optional.ofNullable(latest);
@@ -99,7 +137,9 @@ class DalalOsQuotes {
                 .header("Accept", "application/json").timeout(Duration.ofSeconds(12)).GET().build();
         var response = http.send(request, HttpResponse.BodyHandlers.ofString());
         if (response.statusCode() == 429) throw new RateLimited();
-        if (response.statusCode() == 404 && path.startsWith("/stocks/")) return json.createObjectNode();
+        if (response.statusCode() == 404 && (path.startsWith("/stocks/") || path.startsWith("/security-history/"))) {
+            return json.createObjectNode();
+        }
         if (response.statusCode() != 200) throw new IOException("DalalOS returned HTTP " + response.statusCode());
         JsonNode body;
         try {

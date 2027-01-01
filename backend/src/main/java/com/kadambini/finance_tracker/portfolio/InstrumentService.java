@@ -103,6 +103,9 @@ public class InstrumentService {
         return db.sql("""
                 SELECT DISTINCT stock_isin, instrument_id FROM investment_transactions
                 WHERE user_id = :user AND stock_isin IN (:isins)
+                UNION
+                SELECT current_isin, current_instrument_id FROM stock_corporate_actions
+                WHERE user_id = :user AND current_isin IN (:isins)
                 """).param("user", user).param("isins", isins)
                 .query((row, index) -> Map.entry(row.getString("stock_isin"), row.getLong("instrument_id")))
                 .list().stream().collect(Collectors.groupingBy(Map.Entry::getKey,
@@ -111,14 +114,22 @@ public class InstrumentService {
 
     List<HeldStock> heldStocks(Long user, LocalDate asOf) {
         return db.sql("""
-                WITH positions AS (
-                    SELECT t.user_id, t.instrument_id,
-                           CASE WHEN count(DISTINCT t.stock_isin) = 1 THEN min(t.stock_isin) END AS isin
+                WITH trades AS (
+                    SELECT t.user_id, COALESCE(a.current_instrument_id, t.instrument_id) AS instrument_id,
+                           COALESCE(a.current_isin, CASE WHEN a.current_instrument_id IS NULL
+                               OR a.current_instrument_id = t.instrument_id THEN t.stock_isin END) AS isin,
+                           (CASE WHEN t.type = 'SELL' THEN -t.units ELSE t.units END)
+                             * CASE WHEN t.txn_date < a.effective_date THEN a.split_ratio ELSE 1 END
+                             * CASE WHEN t.txn_date < a.effective_date AND a.bonus_date <= :asOf
+                                    THEN 1 + a.bonus_per_share ELSE 1 END AS units
                     FROM investment_transactions t JOIN instruments i ON i.id = t.instrument_id
+                    LEFT JOIN stock_corporate_actions a ON a.user_id = t.user_id
+                        AND a.legacy_instrument_id = t.instrument_id AND a.effective_date <= :asOf
                     WHERE i.type = 'STOCK' AND t.type IN ('BUY', 'SIP', 'SELL') AND t.txn_date <= :asOf
                         AND (CAST(:user AS BIGINT) IS NULL OR t.user_id = :user)
-                    GROUP BY t.user_id, t.instrument_id
-                    HAVING sum(CASE t.type WHEN 'SELL' THEN -t.units ELSE t.units END) > 0
+                ), positions AS (
+                    SELECT user_id, instrument_id, CASE WHEN count(DISTINCT isin) = 1 THEN min(isin) END AS isin
+                    FROM trades GROUP BY user_id, instrument_id HAVING sum(units) > 0
                 )
                 SELECT i.id, i.code, i.exchange,
                        CASE WHEN count(DISTINCT p.isin) = 1 THEN min(p.isin) END AS isin
@@ -148,6 +159,19 @@ public class InstrumentService {
 
     Map<String, Long> mutualFunds() {
         return db.sql("SELECT code, id FROM instruments WHERE type = 'MF'")
+                .query((row, index) -> Map.entry(row.getString("code"), row.getLong("id"))).list().stream()
+                .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
+    }
+
+    Map<String, Long> heldMutualFunds(long user, LocalDate asOf) {
+        return db.sql("""
+                SELECT i.code, i.id
+                FROM investment_transactions t JOIN instruments i ON i.id = t.instrument_id
+                WHERE t.user_id = :user AND t.txn_date <= :asOf
+                    AND t.type IN ('BUY', 'SIP', 'SELL') AND i.type = 'MF'
+                GROUP BY i.id, i.code
+                HAVING sum(CASE t.type WHEN 'SELL' THEN -t.units ELSE t.units END) > 0
+                """).param("user", user).param("asOf", asOf)
                 .query((row, index) -> Map.entry(row.getString("code"), row.getLong("id"))).list().stream()
                 .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
     }
